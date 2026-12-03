@@ -1,0 +1,15 @@
+{
+ "enabled": true,
+ "check_sec": 10,
+ "chars": 14,
+ "model": "",
+ "backend": "local-qwen3",
+ "sink": "api",
+ "watch_folder": "自动转录",
+ "order": "timeline_first",
+ "clip_color": "",
+ "strip_punct": true,
+ "mode_folder": true,
+ "mode_native": true,
+ "srt_export": true
+}
