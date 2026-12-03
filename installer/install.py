@@ -10,12 +10,16 @@
     python install_voiceswap.py --skip-models   # 只铺程序，不下模型
     python install_voiceswap.py --no-menu --no-autostart
 
-它做四件事：
+它做六件事：
     1. 把程序文件铺到安装目录（core / scripts / VoiceSwap.lua / run.cmd）
     2. 写 paths.json（模型、运行时、输出目录）
-    3. 下载两个模型（Qwen3-ASR-0.6B-hf + Qwen3-ForcedAligner-0.6B-hf）
-    4. 装 Resolve 菜单 + 开机自启（可选）
+    3. 部署 Python 运行时（3.12.9 embeddable + pip + torch + 推理依赖）
+    4. 下载两个模型（Qwen3-ASR-0.6B-hf + Qwen3-ForcedAligner-0.6B-hf）
+    5. 装 Resolve 菜单 + 开机自启（可选）
+    6. 汇总结果
 
+打包成 exe 后（PyInstaller 单文件），payload 由 sys._MEIPASS 提供，
+本文件既是「安装核心」也是解压包内的安装脚本。
 模型下载源按顺序尝试：ModelScope → hf-mirror → HuggingFace 官方。
 支持断点续传：中断后重跑会接着下。
 """
@@ -28,8 +32,17 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+def _app_dir():
+    """PyInstaller 单文件模式把资源解到 sys._MEIPASS；直接跑脚本时是本文件目录。"""
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass and os.path.isdir(meipass):
+        return meipass
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+HERE = _app_dir()
 ROOT = os.path.dirname(HERE)
 PAYLOAD = os.path.join(HERE, "payload")
 
@@ -49,6 +62,32 @@ MIRRORS = [
     ("hf-mirror", "https://hf-mirror.com/%s/resolve/main/"),
     ("HuggingFace", "https://huggingface.co/%s/resolve/main/"),
 ]
+
+# ── Python 运行时 ──────────────────────────────────────────────────────────
+# 用 embeddable 版：免安装、约 11 MB、不写注册表、不需要管理员权限。
+# 装到 <安装目录>\runtime，pip 的脚本会落到 runtime\Scripts\。
+PY_VER = "3.12.9"
+EMBED_MIRRORS = [
+    ("npmmirror",
+     "https://registry.npmmirror.com/-/binary/python/%s/python-%s-embed-amd64.zip"),
+    ("python.org",
+     "https://www.python.org/ftp/python/%s/python-%s-embed-amd64.zip"),
+    ("清华镜像",
+     "https://mirrors.tuna.tsinghua.edu.cn/python/%s/python-%s-embed-amd64.zip"),
+]
+GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
+# 推理引擎需要的第三方包（torch 单独按 GPU/CPU 通道装）
+RUNTIME_PKGS = [
+    "numpy", "soundfile", "imageio-ffmpeg",
+    "transformers", "safetensors", "silero-vad",
+]
+# torch 通道：先 GPU（cu126 对 525+ 驱动兼容面最广），失败退 CPU
+TORCH_CHANNELS = [
+    ("cu126 官方", "https://download.pytorch.org/whl/cu126"),
+    ("cu126 上海交大", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/"),
+]
+TORCH_CPU = "https://download.pytorch.org/whl/cpu"
 
 RESOLVE_UTIL = os.path.join(
     os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
@@ -218,6 +257,182 @@ def ensure_junction(link, target):
         return False
 
 
+def has_nvidia():
+    """检测本机是否有 NVIDIA 显卡：nvidia-smi -L 能列出设备才算有。"""
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and b"GPU 0" in r.stdout
+
+
+def py_exe(runtime):
+    """运行时里的解释器：embeddable 在 runtime\\python.exe，venv 在 runtime\\Scripts\\python.exe。"""
+    for p in (os.path.join(runtime, "python.exe"),
+              os.path.join(runtime, "Scripts", "python.exe")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _run(cmd, timeout=7200):
+    """跑子进程，输出直接透传到控制台。返回退出码。"""
+    try:
+        return subprocess.run(cmd, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        log("      !! 超时（%d 秒）：%s …" % (timeout, " ".join(cmd[:4])))
+        return 124
+    except OSError as e:
+        log("      !! 无法执行：%s" % e)
+        return 127
+
+
+def _check_python(py):
+    """确认这个 python.exe 能跑且是 3.12。"""
+    try:
+        r = subprocess.run([py, "-c", "import sys;print(sys.version_info[:2])"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and b"(3, 12)" in r.stdout
+
+
+def _has_pip(py):
+    try:
+        return subprocess.run([py, "-m", "pip", "--version"],
+                              capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _probe(py, code, timeout=180):
+    """在运行时里执行一段代码，返回 (成功, 输出)。"""
+    try:
+        r = subprocess.run([py, "-c", code], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+    out = (r.stdout or b"").decode("utf-8", "replace").strip()
+    return r.returncode == 0, out
+
+
+def _patch_pth(runtime):
+    """embeddable 自带 ._pth 把 site 注释掉了，pip 装的包会看不见。
+    这里取消注释、补上 site-packages，再补一行 import site。"""
+    try:
+        names = [n for n in os.listdir(runtime) if n.endswith("._pth")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    p = os.path.join(runtime, names[0])
+    try:
+        with open(p, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    keep = [ln for ln in lines if ln.strip() not in ("#import site", "import site")]
+    for extra in ("Lib\\site-packages", "import site"):
+        if extra not in [x.strip() for x in keep]:
+            keep.append(extra)
+    try:
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(keep) + "\n")
+    except OSError:
+        return None
+    return p
+
+
+def deploy_runtime(runtime, with_torch=True):
+    """把 Python 3.12 运行时装进 runtime 目录。
+    返回空字符串表示成功，否则返回失败原因。"""
+    os.makedirs(runtime, exist_ok=True)
+    py = py_exe(runtime)
+    if py and _check_python(py):
+        log("      已存在：%s" % py)
+    else:
+        log("      下载 Python %s embeddable…" % PY_VER)
+        zpath = os.path.join(runtime, "python-embed.zip")
+        ok = False
+        for name, tpl in EMBED_MIRRORS:
+            url = tpl % (PY_VER, PY_VER)
+            log("      [%s] %s" % (name, os.path.basename(url)))
+            if download(url, zpath, timeout=60):
+                ok = True
+                break
+        if not ok:
+            return "Python 运行时下载失败（三个镜像都不通）"
+        try:
+            with zipfile.ZipFile(zpath) as z:
+                bad = z.testzip()
+                if bad:
+                    return "运行时压缩包损坏：%s" % bad
+                z.extractall(runtime)
+        except (OSError, zipfile.BadZipFile) as e:
+            return "运行时解压失败：%s" % e
+        finally:
+            try:
+                os.remove(zpath)
+            except OSError:
+                pass
+        _patch_pth(runtime)
+        py = py_exe(runtime)
+        if not py or not _check_python(py):
+            return "运行时不可用：解压后没有可执行的 python.exe"
+        log("      运行时就绪：%s" % py)
+
+    if not _has_pip(py):
+        log("      安装 pip…")
+        gp = os.path.join(runtime, "get-pip.py")
+        if not download(GET_PIP_URL, gp, timeout=60):
+            return "get-pip.py 下载失败"
+        rc = _run([py, gp, "--no-warn-script-location"], timeout=900)
+        try:
+            os.remove(gp)
+        except OSError:
+            pass
+        if rc != 0 or not _has_pip(py):
+            return "pip 安装失败（退出码 %s）" % rc
+
+    if not with_torch:
+        log("      跳过 torch（--skip-torch）")
+        return ""
+
+    log("      安装 torch（%s）…" % ("检测到 NVIDIA 显卡，走 GPU 通道"
+                                  if has_nvidia() else "未检测到 NVIDIA 显卡，装 CPU 版"))
+    torch_ok = False
+    if has_nvidia():
+        for label, idx in TORCH_CHANNELS:
+            log("      [%s]" % label)
+            rc = _run([py, "-m", "pip", "install", "--no-warn-script-location",
+                       "--index-url", idx, "torch"], timeout=5400)
+            if rc == 0 and _probe(py, "import torch")[0]:
+                torch_ok = True
+                break
+            log("      !! 该通道失败，试下一个")
+    if not torch_ok:
+        rc = _run([py, "-m", "pip", "install", "--no-warn-script-location",
+                   "--index-url", TORCH_CPU, "torch"], timeout=5400)
+        if rc != 0 and not _probe(py, "import torch")[0]:
+            return "torch 安装失败（退出码 %s）" % rc
+    ok, info = _probe(py, "import torch;print(torch.__version__,"
+                          "'| cuda:',torch.cuda.is_available())")
+    log("      torch：%s" % (info if ok else "已安装但导入失败"))
+
+    log("      安装推理依赖…")
+    rc = _run([py, "-m", "pip", "install", "--no-warn-script-location",
+               "-i", PIP_INDEX, "--upgrade-strategy", "only-if-needed"]
+              + RUNTIME_PKGS, timeout=3600)
+    if rc != 0:
+        return "推理依赖安装失败（退出码 %s）" % rc
+
+    ok, _ = _probe(py, "import torch,transformers,silero_vad,numpy,soundfile,"
+                       "imageio_ffmpeg;print('ok')", timeout=300)
+    if not ok:
+        return "依赖装完但导入校验不通过（缺包或版本冲突）"
+    log("      导入校验通过")
+    return ""
+
+
 def write_paths(base, models, runtime):
     p = os.path.join(base, "core", "paths.json")
     data = {
@@ -267,8 +482,13 @@ def install_autostart(base):
 
 
 def find_python(base):
-    """找运行时的 pythonw：优先安装目录，其次环境变量 VOICESWAP_PYTHON。"""
-    cands = [os.path.join(base, "runtime", "Scripts", "pythonw.exe")]
+    """找运行时的解释器：venv 在 runtime\\Scripts\\，embeddable 在 runtime\\ 根下。"""
+    cands = [
+        os.path.join(base, "runtime", "Scripts", "pythonw.exe"),
+        os.path.join(base, "runtime", "Scripts", "python.exe"),
+        os.path.join(base, "runtime", "pythonw.exe"),
+        os.path.join(base, "runtime", "python.exe"),
+    ]
     env = os.environ.get("VOICESWAP_PYTHON")
     if env:
         cands.append(env)
@@ -342,7 +562,7 @@ def do_uninstall(a, cleanup_only=False):
         return 0
 
     log("[3/5] 删程序文件…")
-    for name in ("c", "s", "core", "scripts", "state", "logs", "output"):
+    for name in ("c", "s", "core", "scripts", "state", "logs", "output", "runtime"):
         p = os.path.join(base, name)
         if not os.path.exists(p):
             continue
@@ -396,6 +616,10 @@ def main():
                     help="Python 运行时目录；默认 <安装目录>\\runtime，"
                          "找不到就用环境变量 VOICESWAP_RUNTIME")
     ap.add_argument("--skip-models", action="store_true")
+    ap.add_argument("--skip-runtime", action="store_true",
+                    help="跳过 Python 运行时与推理依赖部署")
+    ap.add_argument("--skip-torch", action="store_true",
+                    help="只装 Python 与 pip，不装 torch")
     ap.add_argument("--no-menu", action="store_true")
     ap.add_argument("--no-autostart", action="store_true")
     ap.add_argument("--yes", action="store_true")
@@ -421,19 +645,28 @@ def main():
     models = a.models_dir or os.path.join(base, "models")
     models = os.path.abspath(models)
 
-    log("\n[1/5] 铺程序文件…")
+    log("\n[1/6] 铺程序文件…")
     n = deploy(base)
     log("      复制 %d 个 py 文件" % n)
 
     runtime = a.runtime or os.environ.get("VOICESWAP_RUNTIME") or os.path.join(base, "runtime")
-    log("\n[2/5] 写 paths.json…")
+    log("\n[2/6] 写 paths.json…")
     log("      %s" % write_paths(base, models, runtime))
 
-    log("\n[3/5] 建 ASCII 短路径（c / s）…")
+    log("\n[3/6] 建 ASCII 短路径（c / s）…")
     ensure_junction(os.path.join(base, "c"), os.path.join(base, "core"))
     ensure_junction(os.path.join(base, "s"), os.path.join(base, "scripts"))
 
-    log("\n[4/5] 模型…")
+    log("\n[4/6] Python 运行时…")
+    if a.skip_runtime:
+        log("      跳过（--skip-runtime）")
+    else:
+        err = deploy_runtime(runtime, with_torch=not a.skip_torch)
+        if err:
+            log("      !! %s" % err)
+            return 4
+
+    log("\n[5/6] 模型…")
     if a.skip_models:
         log("      跳过（--skip-models）")
     else:
@@ -452,7 +685,7 @@ def main():
                 return 3
             log("      %s 完成" % name)
 
-    log("\n[5/5] 集成…")
+    log("\n[6/6] 集成…")
     if not a.no_menu:
         log("      Resolve 菜单：%s" % ("已安装" if install_menu(base) else "跳过（缺 VoiceSwap.lua）"))
     if not a.no_autostart:
@@ -460,6 +693,7 @@ def main():
 
     log("\n完成。")
     log("  程序：%s" % base)
+    log("  运行时：%s" % runtime)
     log("  模型：%s" % models)
     log("  下一步：重启 Resolve → 工作区 → 脚本 → VoiceSwap")
     return 0

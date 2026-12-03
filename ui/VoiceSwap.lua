@@ -20,7 +20,26 @@ local STOPF = ROOT .. "\\STOP"
 local CHECKF = ROOT .. "\\CHECK_NOW"
 local DAEMON = ROOT .. "\\daemon.cmd"
 -- Python 运行时：环境变量 VOICESWAP_PYTHON 优先，其次 <安装目录>\runtime
-local PY = os.getenv("VOICESWAP_PYTHON") or (ROOT .. "\\runtime\\Scripts\\pythonw.exe")
+-- 兼容两种布局：venv（runtime\Scripts\）与 embeddable（runtime\ 根下）
+local function find_py()
+    local env = os.getenv("VOICESWAP_PYTHON")
+    if env then
+        local f = io.open(env, "rb")
+        if f then f:close(); return env end
+    end
+    local cands = {
+        ROOT .. "\\runtime\\Scripts\\pythonw.exe",
+        ROOT .. "\\runtime\\pythonw.exe",
+        ROOT .. "\\runtime\\Scripts\\python.exe",
+        ROOT .. "\\runtime\\python.exe",
+    }
+    for _, p in ipairs(cands) do
+        local f = io.open(p, "rb")
+        if f then f:close(); return p end
+    end
+    return ROOT .. "\\runtime\\Scripts\\pythonw.exe"
+end
+local PY = find_py()
 local DAEMON_PY = ROOT .. "\\c\\daemon.py"
 local AUTOSTART = (os.getenv("APPDATA") or "") ..
     "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\VoiceSwapDaemon.vbs"

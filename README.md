@@ -132,25 +132,34 @@ VoiceSwap 不碰 Resolve 的引擎（那是编译进程序的，没有接口）�
 
 ## 8. 安装与卸载
 
-**安装**（`VoiceSwap安装包.zip`，约 92 KB）：
+**方式一：安装包（推荐）**（`VoiceSwap-Setup-1.0.0.exe`，约 10 MB）：
 
 ```
-双击 install.bat
-  → 铺程序 → 写配置 → 下载模型（约 3.2 GB）→ 装菜单 → 设开机自启
+双击 exe → 选目录（默认 D:\VoiceSwap，必须纯 ASCII）→ 安装
+  → 自动弹控制台，依次跑六步：
+     1 铺程序   2 写 paths.json   3 建 c / s 短路径
+     4 装 Python 3.12.9 + pip + torch + 推理依赖
+     5 下模型（约 3.2 GB）        6 装菜单 + 开机自启
 ```
 
-- 默认装到 `D:\VoiceSwap`，模型放在 `D:\VoiceSwap\models`；`--base` 可换路径；
-- 模型三个源依次尝试：ModelScope → hf-mirror → HuggingFace，支持断点续传；
-- 已存在则跳过下载。
+- 运行时与模型都不打进 exe，安装时联网下载；
+- 有 NVIDIA 显卡时走 cu126 通道装 GPU 版 torch，失败自动回落 CPU 版；
+- 模型三个源依次尝试：ModelScope → hf-mirror → HuggingFace，支持断点续传，已存在则跳过。
+
+**方式二：免安装 zip**（`VoiceSwap-v1.0.0.zip`，约 94 KB）：解压后双击 `install.bat`，
+流程与上面第 1~6 步完全相同，参数可用 `--base` / `--skip-models` / `--skip-torch` /
+`--no-menu` / `--no-autostart`。
 
 **卸载**：
 
 ```
-双击 uninstall.bat
-  → 停守护 → 删菜单/自启 → 删程序 → 模型默认保留
+设置 → 应用 → VoiceSwap → 卸载（或开始菜单「卸载 VoiceSwap」）
+  → 停守护 → 删菜单/自启 → 删程序与运行时 → 模型默认保留
 ```
 
-- 模型在安装目录内才会删（加 `--remove-models`）；指到目录外一律保留，避免误删别的插件共用的模型。
+- 模型默认保留，重装时不用再下 3.2 GB；
+- 要连模型一起删，执行 `VoiceSwapSetupCore.exe --uninstall --remove-models --base D:\VoiceSwap`；
+- 模型在安装目录内才会删；指到目录外一律保留，避免误删别的插件共用的模型。
 
 ---
 
@@ -170,8 +179,9 @@ VoiceSwap 不碰 Resolve 的引擎（那是编译进程序的，没有接口）�
 - **DaVinci Resolve Studio 21.1.2 以上**（`SetTranscription` 需要 Studio）；
 - Windows 10/11；
 - NVIDIA 显卡（CUDA），显存 ≥ 4 GB（1.7B 模型建议 ≥ 8 GB）；
-- 运行环境：Python 3.12 + torch，放在 `<安装目录>\runtime`，或用环境变量
-  `VOICESWAP_RUNTIME` / `VOICESWAP_PYTHON` 指定。
+- 运行环境：安装包自动部署 Python 3.12.9 embeddable + torch 到 `<安装目录>\runtime`；
+  已有环境可跳过，用环境变量 `VOICESWAP_RUNTIME` / `VOICESWAP_PYTHON` 指定；
+- 磁盘占用：程序与运行时约 2~3 GB，模型约 3.2 GB。
 
 ---
 
