@@ -12,6 +12,7 @@ installer/payload/
 installer/build/
 build/
 dist/
+*.spec
 
 # 本机路径配置（由安装器生成，不要提交）
 core/paths.json
