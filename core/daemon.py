@@ -43,7 +43,20 @@ CHECK_FILE = os.path.join(ROOT, "CHECK_NOW")
 HB_FILE = os.path.join(STATE_DIR, "hb.txt")
 PID_FILE = os.path.join(STATE_DIR, "daemon.pid")
 STRIP_FLAG = os.path.join(STATE_DIR, "strip.set")
-DEFAULT_CFG = {"enabled": True, "check_sec": 10, "chars": 12, "model": ""}
+DEFAULT_CFG = {"enabled": True, "check_sec": 10, "chars": 12, "model": "",
+               "idle_unload_sec": 300,
+               # ── 预写：零注入实现"错字不闪" ──────────────────────────────
+               # 时间线上的素材也先写我们的转录，不等官方转录。实测：素材已有转录
+               # 且工程没开说话人检测时，官方转录任务根本不会启动。
+               "prewrite": True,
+               # 识别期间先写一条占位转录，把"用户可能点官方转录"的窗口
+               # 从识别耗时（分钟级）压到轮询间隔（秒级）。
+               "placeholder": True,
+               "placeholder_text": "（识别中…）",
+               # 面板刷新：我们写完转录后 Resolve 不会自己重绘转录面板（只有官方转录
+               # 完成时它才自动打开/刷新）。page = 用 OpenPage 往返一次触发同样的重绘；
+               # timeline = 只重设当前时间线（旧做法，实测不够）；none = 不管。
+               "refresh_mode": "page"}
 
 
 class Stopped(Exception):
@@ -127,6 +140,177 @@ def _native_job(proj, api="GetTranscribeAudioStatus"):
     return st, st.strip().lower() not in _JOB_TERMINAL
 
 
+_SD_SEEN = {"key": None}
+
+
+def _guard_speaker_detection(proj):
+    """把工程的「说话人检测」关掉（这个模式不需要，且会破坏预写）。
+
+    实测（Resolve Studio 21.2.1）：
+      · 素材已有我们的转录 + 说话人检测关 → 官方 TranscribeAudio 任务根本不启动，
+        40 秒后我们的文本原样保留；
+      · 说话人检测开 → 官方任务照跑，2 秒后用官方文本覆盖我们的。
+    """
+    try:
+        cur = str(proj.GetSetting("speakerDetection") or "").strip()
+    except Exception:
+        return
+    if cur in ("", "0", "false", "False", "off", "no"):
+        _SD_SEEN["key"] = None
+        return
+    key = (proj.GetName() or "", cur)
+    if _SD_SEEN["key"] == key:
+        return                     # 同一件事只记一次，别刷屏
+    _SD_SEEN["key"] = key
+    try:
+        ok = proj.SetSetting("speakerDetection", "0")
+    except Exception as e:
+        log("关闭说话人检测失败：%s: %s" % (type(e).__name__, e))
+        return
+    log("工程的说话人检测开着（%s）→ 已自动关闭（%s）："
+        "开着时官方转录会覆盖我们的预写" % (cur, "成功" if ok else "返回 False"))
+
+
+def _clip_start_frame(media, fps):
+    try:
+        tc = str(media.GetClipProperty("Start TC") or "").strip()
+    except Exception:
+        tc = ""
+    f = TR.tc_to_frame(tc, fps) if tc else None
+    return f if f is not None else 0
+
+
+def _clip_frames(media):
+    try:
+        v = str(media.GetClipProperty("Frames") or "").strip()
+    except Exception:
+        return 0
+    return int(v) if v.isdigit() else 0
+
+
+def _placeholder_doc(media, fps, text, base_mode="start_tc"):
+    """一条占位转录：1 段 1 词，跨 1 秒。
+
+    base_mode 是时间码基准：官方文档说词时间是素材源时间码、从片段 Start TC 起算，
+    而现有 build_doc 是从 0 起算；Start TC 为 00:00:00:00 时两者一致。
+    非零起点时先按 Start TC 写，被拒再按 0 写。
+    """
+    base = _clip_start_frame(media, fps) if base_mode == "start_tc" else 0
+    span = max(1, min(_clip_frames(media) or 1, int(round(fps))))
+    s, e = TR.fmt_tc(base, fps), TR.fmt_tc(base + span, fps)
+    return {"language": "zh-CN", "segments": [
+        {"start": s, "end": e, "text": text,
+         "words": [{"start": s, "end": e, "text": text}]}]}
+
+
+def _write_placeholder(media, fps, cfg):
+    text = str(cfg.get("placeholder_text") or "（识别中…）")
+    for mode in ("start_tc", "zero"):
+        try:
+            ok = bool(media.SetTranscription(_placeholder_doc(media, fps, text, mode)))
+        except Exception as e:
+            log("  写占位转录失败：%s: %s" % (type(e).__name__, e))
+            return False
+        if ok:
+            log("  已写占位转录「%s」：识别期间官方转录不会启动" % text)
+            return True
+    log("  占位转录被拒（SetTranscription 返回 False）：识别期间官方转录仍可能启动")
+    return False
+
+
+def _clear_placeholder(media):
+    try:
+        media.ClearTranscription()
+        log("  已清掉占位转录")
+        return True
+    except Exception as e:
+        log("  清占位转录失败：%s: %s" % (type(e).__name__, e))
+        return False
+
+
+def _force_refresh(rs, cfg):
+    """让 Resolve 的转录面板重绘。
+
+    官方转录完成时 Resolve 会自动打开/刷新转录面板；我们用 SetTranscription
+    写进去之后面板**不会**自己重绘 —— 实测必须切一次页面再切回来才显示新文字。
+    OpenPage 就是官方切页面的接口，所以用一次往返来触发同样的重绘。
+    """
+    mode = str(cfg.get("refresh_mode") or "page").strip().lower()
+    if mode == "none":
+        return "none"
+    p = None
+    try:
+        p = rs.GetProjectManager().GetCurrentProject()
+    except Exception:
+        p = None
+    if mode != "page" or p is None:
+        try:
+            t = p.GetCurrentTimeline() if p is not None else None
+            if t is not None:
+                p.SetCurrentTimeline(t)
+                return "timeline"
+        except Exception as e:
+            log("  刷新面板失败（不影响写入）：%s" % e)
+        return "none"
+    try:
+        cur = str(rs.GetCurrentPage() or "").strip().lower()
+    except Exception:
+        cur = ""
+    if not cur:
+        try:
+            t = p.GetCurrentTimeline()
+            if t is not None:
+                p.SetCurrentTimeline(t)
+                return "timeline"
+        except Exception as e:
+            log("  刷新面板失败（不影响写入）：%s" % e)
+        return "none"
+    other = "edit" if cur == "media" else "media"
+    try:
+        rs.OpenPage(other)
+        time.sleep(0.4)
+        rs.OpenPage(cur)
+    except Exception as e:
+        log("  刷新面板失败（不影响写入）：%s" % e)
+        return "none"
+    return "page:%s→%s→%s" % (cur, other, cur)
+
+
+# ── 识别结果缓存：官方任务期间只识别不写，任务结束后直接写 ──────────────
+_DOC_CACHE = {}
+_DOC_CACHE_MAX = 8
+
+
+def _cache_key(media, mpath, cfg):
+    try:
+        st = os.stat(mpath)
+        mtime, size = int(st.st_mtime), st.st_size
+    except OSError:
+        mtime, size = 0, 0
+    try:
+        uid = media.GetUniqueId() or mpath
+    except Exception:
+        uid = mpath
+    return "%s|%d|%d|%s" % (uid, mtime, size, _cfg_sig(cfg))
+
+
+def _cache_get(key):
+    hit = _DOC_CACHE.get(key)
+    if not hit:
+        return None
+    if time.time() - hit["t"] > 3600:
+        _DOC_CACHE.pop(key, None)
+        return None
+    return hit
+
+
+def _cache_put(key, doc, blocks):
+    _DOC_CACHE[key] = {"doc": doc, "blocks": blocks, "t": time.time()}
+    while len(_DOC_CACHE) > _DOC_CACHE_MAX:
+        oldest = min(_DOC_CACHE, key=lambda k: _DOC_CACHE[k]["t"])
+        _DOC_CACHE.pop(oldest, None)
+
+
 def _rotate_log(project_name):
     """新工程/新会话：日志从 0 开始，只留这次的。"""
     try:
@@ -155,6 +339,11 @@ def _pub(cfg, **kw):
     kw.setdefault("mode_folder", 1 if cfg.get("mode_folder", True) else 0)
     kw.setdefault("mode_native", 1 if cfg.get("mode_native") else 0)
     kw.setdefault("qi", _Q["idx"])
+    kw.setdefault("watch_name", str(cfg.get("watch_folder") or ""))
+    kw.setdefault("prewrite", 1 if cfg.get("prewrite", True) else 0)
+    kw.setdefault("placeholder", 1 if cfg.get("placeholder", True) else 0)
+    kw.setdefault("refresh_mode", str(cfg.get("refresh_mode") or "page"))
+    kw.setdefault("clip_color", str(cfg.get("clip_color") or ""))
     write_status(**kw)
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -166,36 +355,81 @@ def _pub(cfg, **kw):
 
 MODE_FOLDER_FLAG = os.path.join(STATE_DIR, "mode_folder.set")
 MODE_NATIVE_FLAG = os.path.join(STATE_DIR, "mode_native.set")
+PREWRITE_FLAG = os.path.join(STATE_DIR, "prewrite.set")
+PLACEHOLDER_FLAG = os.path.join(STATE_DIR, "placeholder.set")
+REFRESH_FLAG = os.path.join(STATE_DIR, "refresh_mode.set")
+WATCH_FOLDER_FLAG = os.path.join(STATE_DIR, "watch_folder.set")
+CLIP_COLOR_FLAG = os.path.join(STATE_DIR, "clip_color.set")
+
+# 等待循环要盯的全部信号文件：出现任何一个就立刻醒
+# （否则用户点了开关要等一整轮 check_sec 才看到变化）
+_SIGNALS = (CHECK_FILE, STOP_FILE, STRIP_FLAG, MODE_FOLDER_FLAG, MODE_NATIVE_FLAG,
+            PREWRITE_FLAG, PLACEHOLDER_FLAG, REFRESH_FLAG, WATCH_FOLDER_FLAG,
+            CLIP_COLOR_FLAG)
+
+# 取值类设置只认白名单里的值（ClipColor 取值见 DaVinciResolveScript.pyi）
+_REFRESH_MODES = ("page", "timeline", "none")
+_CLIP_COLORS = ("", "Orange", "Apricot", "Yellow", "Lime", "Olive", "Green",
+                "Teal", "Navy", "Blue", "Purple", "Violet", "Pink",
+                "Tan", "Beige", "Brown", "Chocolate")
+
+# 布尔类：(标记文件, 配置键, 面板上的名字, 配置里没这个键时的默认值)
+_UI_FLAGS = ((STRIP_FLAG, "strip_punct", "去除标点", False),
+             (MODE_FOLDER_FLAG, "mode_folder", "模式一 · 文件夹转录", True),
+             (MODE_NATIVE_FLAG, "mode_native", "模式二 · 时间线转录", False),
+             (PREWRITE_FLAG, "prewrite", "预写优先", True),
+             (PLACEHOLDER_FLAG, "placeholder", "识别中占位", True))
+# 取值类：(标记文件, 配置键, 面板上的名字, 允许的取值；None = 任意字符串)
+_UI_VALUES = ((WATCH_FOLDER_FLAG, "watch_folder", "监视文件夹", None),
+              (CLIP_COLOR_FLAG, "clip_color", "素材上色", _CLIP_COLORS),
+              (REFRESH_FLAG, "refresh_mode", "写完刷新", _REFRESH_MODES))
+
+
+def _read_flag(flag):
+    """读一个面板标记文件并删掉它；返回内容（去首尾空白），没有/读失败返回 None。"""
+    try:
+        if not os.path.exists(flag):
+            return None
+        with open(flag, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        os.remove(flag)
+        return raw
+    except OSError:
+        return None
 
 
 def _apply_ui_toggle(cfg):
-    """UI 的两个复选框：去除标点 / 用官方引擎。读标记文件 → 改写 config.json。"""
+    """面板改的设置：读 state\\*.set 标记文件 → 改 cfg → 写回 config.json。
+
+    布尔类：内容不是 "0"/""/"false" 就当开。
+    取值类：原样采用，但只认白名单里的值（监视文件夹名另禁路径分隔符）；
+            认不出的值保持原样并记一行日志 —— 面板上一个手滑不至于把配置写坏。
+    """
     changed = []
-    try:
-        if os.path.exists(STRIP_FLAG):
-            with open(STRIP_FLAG, "r", encoding="utf-8") as f:
-                raw = f.read().strip()
-            os.remove(STRIP_FLAG)
-            want = raw not in ("0", "", "false", "False")
-            if bool(cfg.get("strip_punct")) != want:
-                cfg["strip_punct"] = want
-                changed.append("去除标点 = %s" % ("开" if want else "关"))
-    except OSError:
-        pass
-    for flag, key, label in ((MODE_FOLDER_FLAG, "mode_folder", "文件夹转录"),
-                             (MODE_NATIVE_FLAG, "mode_native", "原生转录")):
-        try:
-            if not os.path.exists(flag):
-                continue
-            with open(flag, "r", encoding="utf-8") as f:
-                raw = f.read().strip()
-            os.remove(flag)
-            want = raw not in ("0", "", "false", "False")
-            if bool(cfg.get(key)) != want:
-                cfg[key] = want
-                changed.append("%s = %s" % (label, "开" if want else "关"))
-        except OSError:
-            pass
+    for flag, key, label, default in _UI_FLAGS:
+        raw = _read_flag(flag)
+        if raw is None:
+            continue
+        want = raw not in ("0", "", "false", "False")
+        if bool(cfg.get(key, default)) != want:
+            cfg[key] = want
+            changed.append("%s = %s" % (label, "开" if want else "关"))
+    for flag, key, label, allowed in _UI_VALUES:
+        raw = _read_flag(flag)
+        if raw is None:
+            continue
+        val = raw
+        if allowed is not None and val not in allowed:
+            log("%s：忽略认不出的取值 %r（保持 %r）" % (label, val, cfg.get(key)))
+            continue
+        if key == "watch_folder" and (
+                not val or len(val) > 64
+                or any(c in val for c in '\\/:*?"<>|')):
+            log("监视文件夹：忽略不合法的名字 %r（保持 %r）" % (val, cfg.get(key)))
+            continue
+        if str(cfg.get(key) or "") != val:
+            cfg[key] = val
+            changed.append("%s = %s" % (label, val or "（无）"))
     if not changed:
         return cfg
     try:
@@ -333,6 +567,38 @@ class Worker:
         return self.sink.apply(mp, tl, doc, fps, media=media,
                                backup_key=backup_key, log=log)
 
+    def unload(self):
+        """空闲卸载后端模型（释放显存）。后端不支持时返回 0。"""
+        try:
+            return self.backend.unload(log=log)
+        except Exception as e:
+            log("卸载后端失败：%s: %s" % (type(e).__name__, e))
+            return 0
+
+
+# ── 空闲卸载：模型常驻约 3.6 GB 显存，空闲一段时间就还给 Resolve ─────
+#   实测 8 GB 卡上，本地识别跑完后总占用 7.6 GB；此时用户再点官方转录，
+#   官方还要 +0.3 GB，直接顶到上限。所以必须有这一步。
+_IDLE = {"last": time.time(), "done": False}
+
+
+def _touch_work():
+    """有活干了：重置空闲计时，并允许下一次卸载。"""
+    _IDLE["last"] = time.time()
+    _IDLE["done"] = False
+
+
+def _idle_unload(worker, cfg):
+    sec = int(cfg.get("idle_unload_sec") or 0)
+    if sec <= 0 or _IDLE["done"]:
+        return
+    idle = time.time() - _IDLE["last"]
+    if idle < sec:
+        return
+    freed = worker.unload()
+    _IDLE["done"] = True
+    log("空闲 %d 秒，卸载模型（释放约 %d MB 显存）" % (int(idle), freed))
+
 
 def _source_time_cues(blocks, fps):
     return [(int(round(s * fps)), int(round(e * fps)), t) for s, e, t in blocks]
@@ -422,10 +688,24 @@ def _official_transcribe(proj, media, mpath, cfg, tl_name, base):
 
 
 
-def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None):
+def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
+           why="", job_running=False):
     base = os.path.basename(mpath)
+    _touch_work()          # 有活干：重置空闲计时，别在识别中途卸载模型
     # ★ 开始就先报状态：否则识别跑 3 分钟，界面一直停在上一轮的旧状态
     _pub(cfg, state="识别中…", timeline=tl_name, media=base, pct=1)
+
+    proj = rs.GetProjectManager().GetCurrentProject()
+    key = _cache_key(media, mpath, cfg)
+    hit = _cache_get(key)
+
+    # ★ 占位：素材还没有任何转录时，先写一条占位。
+    #   实测：素材只要有转录且工程没开说话人检测，官方转录任务就不会启动，
+    #   于是识别这几分钟里用户点官方「转录」也不会产生官方错字。
+    ph = False
+    if (not job_running and hit is None and cfg.get("placeholder", True)
+            and why.startswith("还没有转录")):
+        ph = _write_placeholder(media, fps, cfg)
 
     def on_prog(cur, tot):
         # ★ 识别中途也能停：进度回调里查 STOP，命中就抛出去中止
@@ -445,26 +725,71 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None):
         _pub(cfg, state="识别中 %d%%" % pct,
              timeline=tl_name, media=base, pct=pct)
 
-    try:
-        blocks = worker.transcribe(mpath, on_progress=on_prog)
-    except Stopped:
-        log("用户停止：中止当前识别")
-        _pub(cfg, state="已停止", timeline=tl_name, media=base, pct=0, running=0)
-        return "stopped"
-    if not blocks:
-        log("  没有识别到字幕，记为无语音（不再重试）")
-        _save_state(mpath, "EMPTY", 0, _cfg_sig(cfg))
-        _pub(cfg, state="无语音", timeline=tl_name, media=base, pct=0)
-        return "empty"
-    doc = TR.build_doc(_source_time_cues(blocks, fps), fps,
-                       strip_punct=bool(cfg.get("strip_punct")))
-    mp = rs.GetProjectManager().GetCurrentProject().GetMediaPool()
+    # ★ 心跳线程：模型加载和 VAD 阶段没有任何进度回调，主循环的 _pub 也就停了。
+    #   UI 用「心跳超过 check_sec×3 秒」判断守护挂了，于是识别中「启动」键
+    #   反而会被点亮（实测踩到）。这里每 2 秒补一次心跳，和进度回调互不冲突。
+    import threading
+    hb_stop = threading.Event()
+
+    def _hb_loop():
+        while not hb_stop.wait(2.0):
+            try:
+                _pub(cfg, state="识别中…", timeline=tl_name, media=base, pct=1)
+            except Exception:
+                pass
+
+    if hit is not None:
+        doc, blocks = hit["doc"], hit["blocks"]
+        log("  命中识别缓存，直接写入（省掉一次识别）")
+    else:
+        hb = threading.Thread(target=_hb_loop, daemon=True)
+        hb.start()
+        try:
+            blocks = worker.transcribe(mpath, on_progress=on_prog)
+        except Stopped:
+            log("用户停止：中止当前识别")
+            if ph:
+                _clear_placeholder(media)
+            _pub(cfg, state="已停止", timeline=tl_name, media=base, pct=0, running=0)
+            return "stopped"
+        except Exception:
+            if ph:
+                _clear_placeholder(media)      # 别把「识别中…」留在面板里
+            raise
+        finally:
+            hb_stop.set()
+        if not blocks:
+            log("  没有识别到字幕，记为无语音（不再重试）")
+            if ph:
+                _clear_placeholder(media)
+            _save_state(mpath, "EMPTY", 0, _cfg_sig(cfg))
+            _pub(cfg, state="无语音", timeline=tl_name, media=base, pct=0)
+            return "empty"
+        doc = TR.build_doc(_source_time_cues(blocks, fps), fps,
+                           strip_punct=bool(cfg.get("strip_punct")))
+        _cache_put(key, doc, blocks)
+
+    # ★ 官方任务在跑：变更类调用会被拒，先缓存，等它结束再写
+    if job_running or _native_job(proj)[1]:
+        log("  官方任务在跑：结果已缓存，等它结束再写入")
+        _pub(cfg, state="已预识别，等官方任务结束", timeline=tl_name,
+             media=base, pct=100)
+        return "deferred"
+
+    mp = proj.GetMediaPool()
     tl = tl_obj      # 监视文件夹里的素材可能不在时间线上（tl=None 时只写素材级）
     bak = os.path.join(STATE_DIR, os.path.basename(mpath))
     _pub(cfg, state="写入中…", timeline=tl_name, media=base, pct=100)
     res = worker.apply(mp, tl, doc, fps, media=media, backup_key=bak)
     if not res.get("ok"):
+        if _native_job(proj)[1]:
+            log("  写入被官方任务挡住：结果已缓存，等它结束再写")
+            _pub(cfg, state="已预识别，等官方任务结束", timeline=tl_name,
+                 media=base, pct=100)
+            return "deferred"
         log("  写入失败：%s" % res.get("err"))
+        if ph:
+            _clear_placeholder(media)
         return False
     fp, segs = _fp(media.GetTranscription() or {})
     # ★ 官方「转写」可能刚好在我们写入之后才落盘，把我们的覆盖掉。
@@ -500,14 +825,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None):
                 log("  SRT（原目录不可写，改放这里）：%s" % srt_path)
             except Exception as e2:
                 log("  写 SRT 失败（不影响转录）：%s / %s" % (e, e2))
-    # ★ 让 Resolve 的转录面板重绘：实测"重设当前时间线"会触发，不用用户点选
-    try:
-        p = rs.GetProjectManager().GetCurrentProject()
-        t = p.GetCurrentTimeline() if p is not None else None
-        if t is not None:
-            p.SetCurrentTimeline(t)
-    except Exception as e:
-        log("  刷新面板失败（不影响写入）：%s" % e)
+    # ★ 面板重绘统一放到本轮全部写完之后做一次（见 run_once 末尾），
+    #   免得一轮写多个素材时页面来回跳。
     return True
 
 
@@ -560,57 +879,64 @@ def run_once(rs, worker, cfg, adopt=False):
     if pname != _LOG_PROJECT[0]:
         _LOG_PROJECT[0] = pname
         _rotate_log(pname)
-    watch = (cfg.get("watch_folder") or "").strip()
-    _Q["total"], _Q["idx"] = 0, 0
-    if not watch:
-        return 0, 0, {"state": "未启用监视文件夹（watch_folder 为空）"}
-
-    # ① 确保文件夹存在并落盘
-    try:
-        existed = resolve_io.find_subfolder(mp.GetRootFolder(), watch) is not None
-    except Exception:
-        existed = True
-    folder = resolve_io.ensure_folder(mp, watch)
-    if folder is not None and not existed:
-        try:
-            pm.SaveProject()
-            log("已创建监视文件夹：%s" % watch)
-        except Exception as e:
-            log("创建监视文件夹后保存失败：%s" % e)
-        # 建完把媒体池视图切回根目录，别把用户留在新建的文件夹里
-        try:
-            mp.SetCurrentFolder(mp.GetRootFolder())
-        except Exception:
-            pass
-    if folder is None:
-        return 0, 0, {"state": "创建监视文件夹失败", "watch_name": watch}
-
     mode_folder = bool(cfg.get("mode_folder", True))
     mode_native = bool(cfg.get("mode_native"))
     if not mode_folder and not mode_native:
-        return 0, 0, {"state": "两个模式都关着", "watch_name": watch,
+        return 0, 0, {"state": "两个模式都关着",
                       "mode_folder": 0, "mode_native": 0}
 
-    items = resolve_io.folder_clips(folder) if mode_folder else []
-    watch_n = len(items)
-
-    # ★ 官方正在转写/生成字幕时先让路：不跟它抢 GPU，也别两个人同时写同一份转录
+    # ★ 官方任务状态：以前"官方在跑就整轮让路"，现在只让"写"——
+    #   官方任务期间变更类调用会被拒，但识别可以并行跑完并缓存，
+    #   官方一结束就能立刻写入（总耗时从「官方 + 我们」变成 max）。
     jstat, jrun = _native_job(proj)
     _JOB["status"] = jstat
     if jstat.strip().lower() in ("complete", "completed") \
             and _JOB.get("last", "").lower() not in ("complete", "completed"):
         _JOB_SEQ[0] += 1          # 有人刚转完 → 下一轮要重新比对
     _JOB["last"] = jstat
-    if jrun:
-        if _JOB.get("last_yield") != jstat:
-            _JOB["last_yield"] = jstat
-            log("官方正在转写（%s），本轮让路" % jstat)
-        return 0, 0, {"state": "等待官方转写…", "watch_name": watch,
-                      "watch": watch_n, "job": jstat, "waiting": 1,
-                      "mode_folder": 1 if mode_folder else 0,
-                      "mode_native": 1 if mode_native else 0}
-    if _JOB.get("last_yield"):
+    if jrun and _JOB.get("last_yield") != jstat:
+        _JOB["last_yield"] = jstat
+        log("官方正在转写（%s）：本轮只识别不写入，结果缓存到它结束" % jstat)
+    if not jrun and _JOB.get("last_yield"):
         _JOB["last_yield"] = ""
+
+    # ★ 说话人检测必须关着，否则官方转录会照跑并覆盖我们的预写（实测 2 秒覆盖）
+    _guard_speaker_detection(proj)
+
+    watch = (cfg.get("watch_folder") or "").strip()
+    _Q["total"], _Q["idx"] = 0, 0
+    if mode_folder and not watch:
+        return 0, 0, {"state": "文件夹模式开着，但 watch_folder 为空",
+                      "mode_folder": 1, "mode_native": 1 if mode_native else 0}
+
+    # ① 确保文件夹存在并落盘（官方任务期间不能建文件夹，也不能存工程）
+    folder = None
+    if mode_folder:
+        try:
+            existed = resolve_io.find_subfolder(mp.GetRootFolder(), watch) is not None
+        except Exception:
+            existed = True
+        if jrun and not existed:
+            return 0, 0, {"state": "等待官方转写…", "watch_name": watch,
+                          "job": jstat, "waiting": 1,
+                          "mode_folder": 1, "mode_native": 1 if mode_native else 0}
+        folder = resolve_io.ensure_folder(mp, watch)
+        if folder is not None and not existed:
+            try:
+                pm.SaveProject()
+                log("已创建监视文件夹：%s" % watch)
+            except Exception as e:
+                log("创建监视文件夹后保存失败：%s" % e)
+            # 建完把媒体池视图切回根目录，别把用户留在新建的文件夹里
+            try:
+                mp.SetCurrentFolder(mp.GetRootFolder())
+            except Exception:
+                pass
+        if folder is None:
+            return 0, 0, {"state": "创建监视文件夹失败", "watch_name": watch}
+
+    items = resolve_io.folder_clips(folder) if mode_folder else []
+    watch_n = len(items)
 
     seen, todo = set(), []
     last_media, last_state = "", ""
@@ -642,7 +968,13 @@ def run_once(rs, worker, cfg, adopt=False):
                         mi.ClearClipColor()
                 except Exception:
                     pass
-        need, why = _needs_work(mi, path, _cfg_sig(cfg), job_seq=_JOB_SEQ[0])
+        try:
+            need, why = _needs_work(mi, path, _cfg_sig(cfg), job_seq=_JOB_SEQ[0])
+        except Exception as e:
+            # 官方任务期间读接口也可能被拒；这轮先不判定，下轮再说
+            log("素材 %s → 判定失败（%s: %s），本轮跳过"
+                % (os.path.basename(path), type(e).__name__, e))
+            return
         if adopt and not need:
             fpa, sega = _fp(mi.GetTranscription() or {})
             _save_state(path, fpa, sega, _cfg_sig(cfg))
@@ -656,22 +988,25 @@ def run_once(rs, worker, cfg, adopt=False):
                 log("素材 %s → 接管现有转录" % os.path.basename(path))
                 return
         if not empty_ok and why.startswith("还没有转录"):
-            log("素材 %s → 还没官方转录，等它跑完" % os.path.basename(path))
+            log("素材 %s → 还没官方转录，等它跑完（prewrite=false）"
+                % os.path.basename(path))
             last_media, last_state = os.path.basename(path), "等官方转写"
             return
         log("素材 %s → %s" % (os.path.basename(path), why))
         last_media, last_state = os.path.basename(path), why
         if need:
-            todo.append((len(todo), mi, path, fps_use, tl_obj))
+            todo.append((len(todo), mi, path, fps_use, tl_obj, why))
 
     # ① 文件夹模式：放进去就转（空转录也转）
     if mode_folder:
         for mi, path in items:
             consider(mi, path, None, _media_fps(mi), True, "folder")
 
-    # ② 原生模式：只等官方转完再覆盖（没有转录的不动）
+    # ② 时间线模式：prewrite=true 时先写我们的（不等官方），官方转录因此被挡住；
+    #    prewrite=false 时退回老行为（等官方转完再覆盖，会闪错字）。
     if mode_native and tl is not None:
         clips_native = TR.timeline_clips(tl) or TR.timeline_clips(tl, kinds=("audio",))
+        prewrite = bool(cfg.get("prewrite", True))
         for c in clips_native:
             try:
                 mi = c["item"].GetMediaPoolItem()
@@ -680,7 +1015,7 @@ def run_once(rs, worker, cfg, adopt=False):
                 continue
             if mi is None:
                 continue
-            consider(mi, path, tl, resolve_io.timeline_fps(tl), False, "timeline")
+            consider(mi, path, tl, resolve_io.timeline_fps(tl), prewrite, "timeline")
 
     if not todo:
         if mode_folder and watch_n == 0 and last_state == "":
@@ -700,8 +1035,9 @@ def run_once(rs, worker, cfg, adopt=False):
         except Exception:
             pass
     done = 0
+    need_refresh = False
     total = len(todo)
-    for qi, (seq, mi, path, fps_use, tl_obj) in enumerate(todo, 1):
+    for qi, (seq, mi, path, fps_use, tl_obj, why) in enumerate(todo, 1):
         if os.path.exists(STOP_FILE):
             log("发现 STOP 文件，停止")
             break
@@ -718,14 +1054,21 @@ def run_once(rs, worker, cfg, adopt=False):
         last_media, last_state = os.path.basename(path), "识别中…"
         _Q["total"], _Q["idx"] = total, qi
 
-        st = do_one(rs, worker, mi, path, fps_use, cfg, watch, None)
+        # ★ 时间线素材要把 tl_obj 传下去：面板读的是时间线媒体项的转录，
+        #   只写素材级的话「时间轴转录」看不到我们的文本。
+        st = do_one(rs, worker, mi, path, fps_use, cfg, tname, tl_obj,
+                    why=why, job_running=jrun)
         if st is True:
             done += 1
             last_state = "已写入"
+            if tl_obj is not None:
+                need_refresh = True     # 时间线素材写完要刷新面板（一轮只刷一次）
             try:
                 log("保存工程：%s" % pm.SaveProject())
             except Exception as e:
                 log("保存工程失败：%s" % e)
+        elif st == "deferred":
+            last_state = "已预识别，等官方任务结束再写"
         elif st == "empty":
             last_state = "无语音"
         elif st == "stopped":
@@ -733,6 +1076,10 @@ def run_once(rs, worker, cfg, adopt=False):
             break
         else:
             last_state = "写入失败"
+    if need_refresh:
+        how = _force_refresh(rs, cfg)
+        if how != "none":
+            log("已触发面板刷新（%s）" % how)
     return len(seen), done, {"timeline": (tl.GetName() if tl is not None else ""), "media": last_media,
                              "state": last_state, "watch": watch_n,
                              "watch_name": watch,
@@ -782,6 +1129,11 @@ def main():
                  strip_punct=1 if cfg.get("strip_punct") else 0,
                  mode_folder=1 if cfg.get("mode_folder", True) else 0,
                  mode_native=1 if cfg.get("mode_native") else 0,
+                 prewrite=1 if cfg.get("prewrite", True) else 0,
+                 placeholder=1 if cfg.get("placeholder", True) else 0,
+                 refresh_mode=str(cfg.get("refresh_mode") or "page"),
+                 clip_color=str(cfg.get("clip_color") or ""),
+                 watch_name=str(cfg.get("watch_folder") or ""),
                  sink=str(cfg.get("sink") or "api"))
     _LAST_WHY = ""            # 上一次"连不上"的原因，用于避免重复刷同样的详细日志
     while True:
@@ -796,9 +1148,17 @@ def main():
                 _LAST_WHY = ""
                 n, done, info = run_once(rs, worker, cfg, adopt=adopt)
                 log("本轮：检查 %d 个素材，处理 %d 个" % (n, done))
+                # 空闲卸载：没有活、也没有官方任务在等时，把模型显存还给 Resolve
+                if done:
+                    _touch_work()
+                elif (not info.get("waiting") and not info.get("pending")
+                      and not info.get("queue")):
+                    _idle_unload(worker, cfg)
             else:
                 why = getattr(resolve_io, "LAST_ERROR", "") or "原因未知"
                 info = {"state": "连不上 Resolve"}
+                # Resolve 没开就干不了活：把模型显存也让出来
+                _idle_unload(worker, cfg)
                 # 同一种原因只详细记一次，之后降级成一句话，免得日志被刷屏
                 if why != _LAST_WHY:
                     _LAST_WHY = why
@@ -824,6 +1184,10 @@ def main():
                      strip_punct=1 if cfg.get("strip_punct") else 0,
                      mode_folder=1 if cfg.get("mode_folder", True) else 0,
                      mode_native=1 if cfg.get("mode_native") else 0,
+                     prewrite=1 if cfg.get("prewrite", True) else 0,
+                     placeholder=1 if cfg.get("placeholder", True) else 0,
+                     refresh_mode=str(cfg.get("refresh_mode") or "page"),
+                     clip_color=str(cfg.get("clip_color") or ""),
                      sink=str(cfg.get("sink") or "api"))
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
@@ -845,10 +1209,7 @@ def main():
         while time.time() - t0 < wait:
             # 有信号文件（立即检查/停止/UI 改了设置）就马上醒，
             # 否则用户点了模式要等 10 秒才看到颜色变化
-            if (os.path.exists(CHECK_FILE) or os.path.exists(STOP_FILE)
-                    or os.path.exists(STRIP_FLAG)
-                    or os.path.exists(MODE_FOLDER_FLAG)
-                    or os.path.exists(MODE_NATIVE_FLAG)):
+            if any(os.path.exists(p) for p in _SIGNALS):
                 break
             time.sleep(0.5)
         if os.path.exists(CHECK_FILE):
@@ -856,7 +1217,9 @@ def main():
                 os.remove(CHECK_FILE)
             except OSError:
                 pass
-    write_status(t=int(time.time()), running=0, state="已停止")
+    # ★ 退出时也要写全字段：只写 running/state 的话，面板会把模式开关
+    #   和模式专属设置全读成"没有" → 停止后看起来像全被关掉了
+    _pub(cfg, state="已停止", running=0, pct=0)
     # ★ 退出时清掉心跳：否则 60 秒内重启会被单实例检查挡掉（表现为"启动没反应"）
     for p in (HB_FILE, PID_FILE):
         try:

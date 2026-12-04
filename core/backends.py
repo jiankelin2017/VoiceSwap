@@ -38,6 +38,14 @@ class Backend:
     def transcribe(self, media_path, chars=12, log=print, progress=None):
         raise NotImplementedError
 
+    def unload(self, log=print):
+        """释放模型占用的显存/内存，返回释放的 MB。
+
+        由 daemon 在空闲一段时间后调用（config: idle_unload_sec）。
+        默认什么都不做；占用显存的后端自己覆盖。
+        """
+        return 0
+
 
 class LocalQwenBackend(Backend):
     """本地 Qwen3-ASR + 强制对齐（当前唯一可用实现）。"""
@@ -78,6 +86,26 @@ class LocalQwenBackend(Backend):
                                  progress=progress)
         log("识别完成：%d 条，%.1f 秒" % (len(blocks), time.time() - t0))
         return blocks
+
+    def unload(self, log=print):
+        """空闲卸载：把 Engine 连同模型引用一起丢掉，下次用时重新加载。
+
+        实测 0.6B + 对齐器常驻约 3.6 GB 显存；不释放的话，用户跑完本地识别
+        再去点官方转录，8 GB 卡就只剩几百 MB 余量了。
+        """
+        eng, self._engine = self._engine, None
+        if eng is None:
+            return 0
+        try:
+            freed = eng.unload()
+        except Exception as e:
+            log("卸载模型失败：%s: %s" % (type(e).__name__, e))
+            return 0
+        if freed:
+            log("已卸载模型，释放约 %d MB 显存" % freed)
+        else:
+            log("已卸载模型")
+        return freed
 
 
 class NativeBackend(Backend):

@@ -5,16 +5,16 @@
 ;     · 注册开始菜单快捷方式 / 卸载项
 ;     · 装完自动调起安装核心 —— 它才是真正干活的：
 ;       铺程序、装 Python 3.12 运行时 + torch、下两个模型（约 3.2 GB）、
-;       装 Resolve 菜单、设开机自启
+;       设开机自启 + 装 Resolve 菜单面板（加 --no-menu 才跳过）
 ;
 ;   模型与运行时都不打进安装包，安装时在线下载。
 ;
 ; 编译：先跑 build.bat 生成 dist\VoiceSwapSetupCore.exe，再由 ISCC 编译本文件。
 
 #define MyAppName "VoiceSwap"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.1.0"
 ; 产品对外版本用三段（文件名 / 开始菜单），exe 属性里补第四位构建号，遵守四段式 1.0.1.0
-#define MyAppBuildVersion "1.0.3.0"
+#define MyAppBuildVersion "1.1.0.0"
 #define MyAppExe "VoiceSwapSetupCore.exe"
 #define MyAppPublisher "jiankelin2017"
 #define MyAppURL "https://github.com/jiankelin2017/VoiceSwap"
@@ -61,7 +61,7 @@ Name: "{group}\VoiceSwap 控制台"; Filename: "{app}\run.cmd"; WorkingDir: "{ap
 Name: "{group}\卸载 VoiceSwap"; Filename: "{uninstallexe}"
 
 [Run]
-; 装完自动调起安装核心：铺程序 + 装运行时 + 下模型 + 装菜单 + 开机自启。
+; 装完自动调起安装核心：铺程序 + 装运行时 + 下模型 + 开机自启 + 装 Resolve 菜单面板。
 ; nowait：不让向导卡在最后一页等几十分钟；控制台窗口自己显示进度。
 ; skipifsilent：静默安装（/SILENT）时不自动跑，留给用户从开始菜单手动点。
 Filename: "{app}\_setup\{#MyAppExe}"; \

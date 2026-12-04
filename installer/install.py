@@ -15,7 +15,7 @@
     2. 写 paths.json（模型、运行时、输出目录）
     3. 部署 Python 运行时（3.12.9 embeddable + pip + torch + 推理依赖）
     4. 下载两个模型（Qwen3-ASR-0.6B-hf + Qwen3-ForcedAligner-0.6B-hf）
-    5. 装 Resolve 菜单 + 开机自启（可选）
+    5. 装 Resolve 菜单面板 + 开机自启（菜单默认装，`--no-menu` 跳过）
     6. 汇总结果
 
 打包成 exe 后（PyInstaller 单文件），payload 由 sys._MEIPASS 提供，
@@ -276,6 +276,8 @@ def deploy(base):
             break
     if os.path.isfile(os.path.join(src, "run.cmd")):
         shutil.copy2(os.path.join(src, "run.cmd"), os.path.join(base, "run.cmd"))
+    if os.path.isfile(os.path.join(src, "vsctl.cmd")):
+        shutil.copy2(os.path.join(src, "vsctl.cmd"), os.path.join(base, "vsctl.cmd"))
     cfg = os.path.join(base, "config.json")
     if not os.path.exists(cfg):
         tpl = os.path.join(src, "config.example.json")
@@ -506,20 +508,22 @@ def write_paths(base, models, runtime, core_dir=None):
 
 
 def install_menu(base):
-    os.makedirs(RESOLVE_UTIL, exist_ok=True)
+    """把面板装进 Resolve 脚本目录。失败只返回 False，不让安装中断。"""
     src = os.path.join(base, "VoiceSwap.lua")
     if not os.path.isfile(src):
         return False
     # 把默认安装路径替换成实际路径（Lua 里是 "D:\\VoiceSwap" 的转义写法）
     try:
+        os.makedirs(RESOLVE_UTIL, exist_ok=True)
         with open(src, encoding="utf-8") as f:
             lua = f.read()
         lua = lua.replace("D:\\\\VoiceSwap", base.replace("\\", "\\\\"))
         with open(os.path.join(RESOLVE_UTIL, "VoiceSwap.lua"), "w",
                   encoding="utf-8", newline="\n") as f:
             f.write(lua)
-    except OSError:
-        shutil.copy2(src, os.path.join(RESOLVE_UTIL, "VoiceSwap.lua"))
+    except OSError as e:
+        log("      写 Resolve 菜单失败：%s: %s" % (type(e).__name__, e))
+        return False
     return True
 
 
@@ -631,7 +635,7 @@ def do_uninstall(a, cleanup_only=False):
                 shutil.rmtree(p, ignore_errors=True)
         except (OSError, AttributeError):
             shutil.rmtree(p, ignore_errors=True)
-    for fn in ("VoiceSwap.lua", "run.cmd", "config.json", "STOP",
+    for fn in ("VoiceSwap.lua", "run.cmd", "vsctl.cmd", "config.json", "STOP",
                "安装到Resolve菜单.bat", "识别并替换.bat", "剪完重计时.bat"):
         try:
             os.remove(os.path.join(base, fn))
@@ -678,7 +682,10 @@ def main():
                     help="跳过 Python 运行时与推理依赖部署")
     ap.add_argument("--skip-torch", action="store_true",
                     help="只装 Python 与 pip，不装 torch")
-    ap.add_argument("--no-menu", action="store_true")
+    ap.add_argument("--no-menu", action="store_true",
+                    help="不安装 Resolve 菜单面板（默认安装）")
+    ap.add_argument("--menu", action="store_true",
+                    help="安装 Resolve 菜单面板（默认行为，留着兼容旧命令行）")
     ap.add_argument("--no-autostart", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--uninstall", action="store_true", help="卸载")
@@ -745,8 +752,11 @@ def main():
             log("      %s 完成" % name)
 
     log("\n[6/6] 集成…")
-    if not a.no_menu:
-        log("      Resolve 菜单：%s" % ("已安装" if install_menu(base) else "跳过（缺 VoiceSwap.lua）"))
+    if a.no_menu:
+        log("      Resolve 菜单：未安装（--no-menu）")
+    else:
+        log("      Resolve 菜单：%s"
+            % ("已安装" if install_menu(base) else "未安装（缺 VoiceSwap.lua 或没有管理员权限）"))
     if not a.no_autostart:
         log("      开机自启：%s" % ("已设置" if install_autostart(base) else "跳过（缺 runtime）"))
 

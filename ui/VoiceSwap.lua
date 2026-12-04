@@ -201,10 +201,22 @@ local win = disp:AddWindow({
             ui:Label{ Weight = 0.31, Text = "" },
         },
         ui:HGroup{ Weight = 0, Spacing = 8,
-            ui:Button{ ID = "FolderBtn", Text = "文件夹转录", Weight = 0.22 },
-            ui:Button{ ID = "NativeBtn", Text = "原生转录", Weight = 0.22 },
-            ui:Label{ ID = "ModeLbl", Text = "", Weight = 0.56 },
+            ui:Button{ ID = "FolderBtn", Text = "模式一 · 文件夹转录", Weight = 0.32 },
+            ui:Label{ ID = "M1WatchLbl", Text = "监视文件夹", Weight = 0.11 },
+            ui:TextEdit{ ID = "WatchEdit", Weight = 0.22 },
+            ui:Button{ ID = "WatchBtn", Text = "应用", Weight = 0.09 },
+            ui:Button{ ID = "ColorBtn", Text = "上色：无", Weight = 0.20 },
+            ui:Label{ Weight = 0.06, Text = "" },
         },
+        ui:Label{ ID = "Mode1Lbl", Text = "", Weight = 0 },
+        ui:HGroup{ Weight = 0, Spacing = 8,
+            ui:Button{ ID = "NativeBtn", Text = "模式二 · 时间线转录", Weight = 0.32 },
+            ui:CheckBox{ ID = "PrewriteChk", Text = "预写优先", Weight = 0.15 },
+            ui:CheckBox{ ID = "PlaceholderChk", Text = "识别中占位", Weight = 0.18 },
+            ui:Button{ ID = "RefreshBtn", Text = "写完刷新：—", Weight = 0.23 },
+            ui:Label{ Weight = 0.12, Text = "" },
+        },
+        ui:Label{ ID = "Mode2Lbl", Text = "", Weight = 0 },
 
         ui:Label{ ID = "HintLbl", Text = "", Weight = 0 },
 
@@ -222,6 +234,13 @@ local function style_all()
     L("LineLbl", STYLE.value)  L("MediaLbl", STYLE.value)
     L("BackendLbl", STYLE.hint) L("SinkLbl", STYLE.hint)
     L("HintLbl", STYLE.hint)
+    L("M1WatchLbl", STYLE.hint)
+    L("Mode1Lbl", STYLE.hint)
+    L("Mode2Lbl", STYLE.hint)
+    L("WatchEdit", "background-color:#1B1B1B;color:#D8D8D8;border:1px solid #3A3A3A;border-radius:4px;padding:3px 6px;max-height:26px;min-height:22px;")
+    L("WatchBtn", STYLE.normal)
+    L("ColorBtn", STYLE.normal)
+    L("RefreshBtn", STYLE.normal)
     L("LogTitle", "color:#7A7A7A;font-size:11px;")
     L("LogEdit", STYLE.log)
     L("ProgBar", "font-family:Consolas,monospace;color:#9FE1CB;font-size:12px;")
@@ -237,6 +256,7 @@ local function set_btn(id, styleKey, enabled)
 end
 
 local lastLog, lastGeo = "", nil
+local lastWatch, lastColor, lastRefresh = nil, nil, nil
 
 local function read_geo()
     local ok, g = pcall(function() return win.Geometry end)
@@ -264,13 +284,63 @@ end
 local doneCloseAt, lastDoneT = nil, 0
 local startedAt = nil      -- 点「启动」的时刻，用于 12 秒后判断是否真的起来了
 
-local MODE_LABELS = { FolderBtn = "文件夹转录", NativeBtn = "原生转录" }
+local MODE_LABELS = { FolderBtn = "模式一 · 文件夹转录", NativeBtn = "模式二 · 时间线转录" }
 
 local function style_mode_btn(id, on)
     local b = win:Find(id)
     if not b then return end
     b.Text = (on and "● " or "○ ") .. (MODE_LABELS[id] or "")
     b.StyleSheet = on and STYLE.accent or STYLE.normal
+end
+
+-- ── 模式专属设置的取值表（顺序 = 按钮每点一次轮到下一个）──────────────
+-- 颜色取值必须和 Resolve 的 ClipColor 一致（见 DaVinciResolveScript.pyi）
+local REFRESH_MODES = { "page", "timeline", "none" }
+local REFRESH_TEXT = { page = "页面往返", timeline = "重设时间线", none = "不刷新" }
+local CLIP_COLORS = { "", "Orange", "Apricot", "Yellow", "Lime", "Olive", "Green",
+                      "Teal", "Navy", "Blue", "Purple", "Violet", "Pink",
+                      "Tan", "Beige", "Brown", "Chocolate" }
+
+-- 写一个信号文件给守护进程：它读到就改 config.json 并把文件删掉
+local function write_flag(name, value)
+    local f = io.open(ROOT .. "\\state\\" .. name, "wb")
+    if not f then return false end
+    f:write(tostring(value))
+    f:close()
+    return true
+end
+
+-- 轮到下一个取值；认不出的值从头开始
+local function cycle_value(list, cur)
+    for i = 1, #list do
+        if list[i] == cur then return list[(i % #list) + 1] end
+    end
+    return list[1]
+end
+
+-- 守护没在跑时，改的设置要等它下次启动才生效：提示里说清楚，别让人以为没生效
+local function daemon_idle()
+    local st = read_status()
+    if not st then return true end
+    if (tonumber(st.running) or 0) == 0 then return true end
+    local sec = tonumber(st.check_sec) or 10
+    return (os.time() - (tonumber(st.t) or 0)) > math.max(6, sec * 3)
+end
+
+local function set_flag_hint(msg)
+    if daemon_idle() then
+        hint(msg .. "（守护未启动，启动后生效）", 12)
+    else
+        hint(msg)
+    end
+end
+
+local function color_text(v)
+    return "上色：" .. ((v and v ~= "") and tostring(v) or "无")
+end
+
+local function refresh_text(v)
+    return "写完刷新：" .. (REFRESH_TEXT[v] or "—")
 end
 
 -- 待生效状态：连点也不会丢，也不会被 1 秒后的状态回读刷回去
@@ -342,7 +412,11 @@ local function refresh()
         win:Find("MediaLbl").Text = "素材：" .. ((st.media ~= "" and st.media) or "—")
         win:Find("BackendLbl").Text = "后端：" .. (BACKEND_TEXT[st.backend] or (st.backend ~= "" and st.backend) or "—")
         win:Find("SinkLbl").Text = "写入：" .. (SINK_TEXT[st.sink] or (st.sink ~= "" and st.sink) or "—")
-        set_btn("StartBtn", "primary", not alive)
+        -- ★ 识别/写入/官方转写进行中：启动键必须灰掉，否则用户会误点
+        --   （模型加载和 VAD 阶段没有进度回调，心跳会断 30 秒以上）
+        local busy = (stext:find("识别") or stext:find("写入")
+                      or stext:find("官方转写") or stext:find("等待官方"))
+        set_btn("StartBtn", "primary", (not alive) and (not busy))
         set_btn("StopBtn", "danger", running)
         set_btn("CheckBtn", "accent", running)
 
@@ -382,12 +456,91 @@ local function refresh()
     fa, na = fa_show, na_show
     style_mode_btn("FolderBtn", fa)
     style_mode_btn("NativeBtn", na)
-    local ml = win:Find("ModeLbl")
-    if ml then
-        if fa and na then ml.Text = "文件夹自动转 + 官方转完再覆盖"
-        elseif fa then ml.Text = "只有放进「自动转录」的才转"
-        elseif na then ml.Text = "只有你点官方转写后才覆盖"
-        else ml.Text = "两个都关着，什么都不做" end
+
+    -- ── 模式一专属：监视文件夹名 / 素材上色 ─────────────────────────
+    local wn = st and st.watch_name
+    if wn ~= nil then wn = tostring(wn) end
+    if wn ~= nil then
+        pending_clear("watch_folder", wn)
+        local show = pending_get("watch_folder")
+        if show == nil then show = wn end
+        -- 只在值变了才回写，免得覆盖用户正在输入的内容
+        if show ~= lastWatch then
+            lastWatch = show
+            local ed = win:Find("WatchEdit")
+            if ed then ed.Text = tostring(show) end
+        end
+    end
+    local cc = st and st.clip_color
+    if cc ~= nil then cc = tostring(cc) end
+    if cc ~= nil then
+        pending_clear("clip_color", cc)
+        local show = pending_get("clip_color")
+        if show == nil then show = cc end
+        if show ~= lastColor then
+            lastColor = show
+            local cb = win:Find("ColorBtn")
+            if cb then cb.Text = color_text(show) end
+        end
+    end
+    local m1 = win:Find("Mode1Lbl")
+    if m1 then
+        if not st then
+            m1.Text = "守护未启动：点「启动」后按上次保存的设置运行"
+        elseif not fa then
+            m1.Text = "模式一已关：放进监视文件夹的素材不会转"
+        elseif (wn or "") == "" then
+            m1.Text = "还没设监视文件夹名：填一个名字再点「应用」"
+        else
+            m1.Text = "放进「" .. wn .. "」的素材自动转录；上色只对文件夹里的素材生效"
+        end
+    end
+
+    -- ── 模式二专属：预写优先 / 识别中占位 / 写完刷新 ─────────────────
+    local pw = st and st.prewrite
+    if pw ~= nil then
+        local actual = (tonumber(pw) or 0) == 1
+        pending_clear("prewrite", actual)
+        local show = pending_get("prewrite")
+        if show == nil then show = actual end
+        local c = win:Find("PrewriteChk")
+        if c then c.Checked = show end
+    end
+    local ph = st and st.placeholder
+    if ph ~= nil then
+        local actual = (tonumber(ph) or 0) == 1
+        pending_clear("placeholder", actual)
+        local show = pending_get("placeholder")
+        if show == nil then show = actual end
+        local c = win:Find("PlaceholderChk")
+        if c then c.Checked = show end
+    end
+    local rm = st and st.refresh_mode
+    if rm ~= nil then rm = tostring(rm) end
+    if rm ~= nil then
+        pending_clear("refresh_mode", rm)
+        local show = pending_get("refresh_mode")
+        if show == nil then show = rm end
+        if show ~= lastRefresh then
+            lastRefresh = show
+            local rb = win:Find("RefreshBtn")
+            if rb then rb.Text = refresh_text(show) end
+        end
+    end
+    local m2 = win:Find("Mode2Lbl")
+    if m2 then
+        if not st then
+            m2.Text = "守护未启动：点「启动」后按上次保存的设置运行"
+        elseif not na then
+            m2.Text = "模式二已关：时间线上的素材不会转"
+        elseif pw ~= nil and (tonumber(pw) or 0) == 0 then
+            m2.Text = "预写优先关：等官方转完再覆盖（会闪一下官方错字）"
+        else
+            m2.Text = "先写我们的转录，官方转录因此不启动（错字不闪）"
+                .. ((ph ~= nil and (tonumber(ph) or 0) == 0)
+                    and "；占位已关，识别期间官方仍可能抢先转"
+                    or "；识别期间先写占位「（识别中…）」")
+        end
     end
 
     if hintUntil > 0 and os.time() > hintUntil then
@@ -466,22 +619,108 @@ local function toggle_mode(flagName, key, label, btnId)
     if base == nil then base = actual end
     local want = not base
 
-    local f = io.open(ROOT .. "\\state\\" .. flagName, "wb")
-    if f then
-        f:write(want and "1" or "0")
-        f:close()
+    if not write_flag(flagName, want and "1" or "0") then
+        hint("写设置文件失败：" .. ROOT .. "\\state\\" .. flagName, 15)
+        return
     end
     pending_set(key, want)
     style_mode_btn(btnId, want)
-    hint((want and "已开启：" or "已关闭：") .. label)
+    set_flag_hint((want and "已开启：" or "已关闭：") .. label)
 end
 
 function win.On.FolderBtn.Clicked(ev)
-    toggle_mode("mode_folder.set", "mode_folder", "文件夹转录", "FolderBtn")
+    toggle_mode("mode_folder.set", "mode_folder", "模式一 · 文件夹转录", "FolderBtn")
 end
 
 function win.On.NativeBtn.Clicked(ev)
-    toggle_mode("mode_native.set", "mode_native", "原生转录（等官方转完再覆盖）", "NativeBtn")
+    toggle_mode("mode_native.set", "mode_native", "模式二 · 时间线转录", "NativeBtn")
+end
+
+-- 模式一：监视文件夹名（改名后旧文件夹保留，只是不再自动转）
+function win.On.WatchBtn.Clicked(ev)
+    local ed = win:Find("WatchEdit")
+    if not ed then return end
+    local v = tostring(ed.Text or ""):gsub("[\r\n\t]", " ")
+    v = v:gsub("^%s+", ""):gsub("%s+$", "")
+    if v == "" then
+        hint("文件夹名不能为空：先填一个名字再点「应用」", 10)
+        return
+    end
+    if v:find('[/:*?"<>|]') or v:find("\\", 1, true) then
+        hint('文件夹名不能含 / : * ? " < > | 或反斜杠', 10)
+        return
+    end
+    if not write_flag("watch_folder.set", v) then
+        hint("写设置文件失败", 15)
+        return
+    end
+    pending_set("watch_folder", v)
+    set_flag_hint("已请求：监视文件夹改为「" .. v .. "」（旧文件夹保留，不再自动转）")
+end
+
+-- 模式一：素材上色（点一次换一种颜色，转回「无」）
+function win.On.ColorBtn.Clicked(ev)
+    local st = read_status()
+    local cur = (st and st.clip_color) or ""
+    local base = pending_get("clip_color")
+    if base == nil then base = cur end
+    local nxt = cycle_value(CLIP_COLORS, base)
+    if not write_flag("clip_color.set", nxt) then
+        hint("写设置文件失败", 15)
+        return
+    end
+    pending_set("clip_color", nxt)
+    lastColor = nxt
+    local cb = win:Find("ColorBtn")
+    if cb then cb.Text = color_text(nxt) end
+    set_flag_hint(nxt == "" and "已请求：文件夹里的素材不上色"
+                  or ("已请求：文件夹里的素材上色 " .. nxt))
+end
+
+-- 模式二：预写优先
+function win.On.PrewriteChk.Clicked(ev)
+    local chk = win:Find("PrewriteChk")
+    if not chk then return end
+    local want = chk.Checked and true or false
+    if not write_flag("prewrite.set", want and "1" or "0") then
+        hint("写设置文件失败", 15)
+        return
+    end
+    pending_set("prewrite", want)
+    set_flag_hint(want and "已开启：预写优先（官方转录不会启动）"
+                 or "已关闭：等官方转完再覆盖（会闪官方错字）")
+end
+
+-- 模式二：识别中占位
+function win.On.PlaceholderChk.Clicked(ev)
+    local chk = win:Find("PlaceholderChk")
+    if not chk then return end
+    local want = chk.Checked and true or false
+    if not write_flag("placeholder.set", want and "1" or "0") then
+        hint("写设置文件失败", 15)
+        return
+    end
+    pending_set("placeholder", want)
+    set_flag_hint(want and "已开启：识别期间先写占位「（识别中…）」"
+                 or "已关闭：识别期间不写占位（官方可能抢先转）")
+end
+
+-- 模式二：写完刷新方式（点一次换一种）
+function win.On.RefreshBtn.Clicked(ev)
+    local st = read_status()
+    local cur = (st and st.refresh_mode) or "page"
+    local base = pending_get("refresh_mode")
+    if base == nil then base = cur end
+    local nxt = cycle_value(REFRESH_MODES, base)
+    if not write_flag("refresh_mode.set", nxt) then
+        hint("写设置文件失败", 15)
+        return
+    end
+    pending_set("refresh_mode", nxt)
+    lastRefresh = nxt
+    local rb = win:Find("RefreshBtn")
+    if rb then rb.Text = refresh_text(nxt) end
+    set_flag_hint("写完刷新方式：" .. (REFRESH_TEXT[nxt] or nxt))
 end
 
 function win.On.StripChk.Clicked(ev)
