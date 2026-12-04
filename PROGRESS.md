@@ -2,9 +2,9 @@
 
 ## 当前版本
 
-**1.1.0.0**
+**1.1.1.0**
 
-版本号采用四段式 `主.功能.修订.构建`。本次为功能位变更（预写优先 + `vsctl.cmd` 命令行启停）：修订位与构建位归零。
+版本号采用四段式 `主.功能.修订.构建`。本次为修订位变更（修目录布局缺陷 + 独立性自检）：功能位与构建位不动。
 
 ## 阶段表
 
@@ -16,6 +16,75 @@
 | P2 | 显存与体验收尾（1.0.2.0） | 完成 |
 | 修复 | 开机/后台 CMD 黑窗口闪动（1.0.3.0） | 完成 |
 | P4 | 预写优先：官方文本零帧出现；面板保留 + `vsctl.cmd` 启停（1.1.0.0） | 完成（真机验证通过） |
+| P5 | 开发包整理与独立性验证：布局缺陷修复 + 自检脚本（1.1.1.0） | 完成（临时目录 18/18 通过） |
+
+## 1.1.1.0 — 两种目录布局各坏一半（2026-12-04）
+
+### 现象
+
+| 场景 | 报错 |
+|---|---|
+| 新机器（标准安装布局 `core` + `scripts`）执行 `vsctl.cmd status` | `can't open file '...\s\vsctl.py'` |
+| 开发机（部署目录 `01_核心` + `c`/`s` junction）执行 `run.cmd --file` | `ModuleNotFoundError: No module named 'asr_engine'` |
+
+### 根因（可验证事实）
+
+| 文件 | 原写法 | 后果 |
+|---|---|---|
+| `vsctl.cmd` 第 12 行 | `"%~dp0s\vsctl.py"` | 只认开发布局的 `s` junction；标准安装没有 `s`，直接找不到脚本 |
+| `run.cmd`（仓库版） | `%ROOT%scripts\voiceswap.py` | 只认标准布局；开发布局部署目录没有 `scripts` 目录 |
+| `scripts\*.py`（canary / inject / land / retime / voiceswap） | `CORE = <根>\core` | 开发布局的程序目录是 `01_核心`，只在 `c` 后面，找不到模块 |
+| `scripts\vsctl.py` 第 24 行 | `DAEMON = <根>\c\daemon.py` | 反向硬编码 `c`；标准安装没有 `c`，`start` 必然失败 |
+| `daemon.cmd` | 部署目录独有 | 不在 `payload`、不在 install.py 部署清单、不在 iss 卸载清单，属孤儿文件 |
+
+一句话：`core` 与 `c` 两套路径假设混在同一条链路上，两种布局必坏一半。
+
+### 修复
+
+| 文件 | 改动 |
+|---|---|
+| `scripts\voiceswap.py`、`canary.py`、`inject.py`、`land.py`、`retime.py` | 程序目录改为依次探测 `core` → `c`，命中后 `os.path.realpath()` 解开 junction；都找不到时退回 `core` |
+| `scripts\vsctl.py` | 同上，`DAEMON` 由 `CORE` 拼出，不再写死 `c` |
+| `vsctl.cmd`、`run.cmd` | 入口脚本先找 `scripts\`，不存在再退 `s\`；两处都找不到时报明确路径并退出码 1 |
+| `daemon.cmd` | 删除（副本留 `D:\VoiceSwap\backup-20261204-1845-cleanup`） |
+| `tests\test_standalone.py` | 新增：六组共 18 项自检 |
+
+### 独立性验证（临时目录模拟干净机器）
+
+做法：`%TEMP%\vs-indep` 铺标准安装布局（`core` + `scripts`，**不带 junction、不带 paths.json**），
+运行时用 robocopy 真实复制（31268 个文件 / 3.32 GB，与源逐文件核对一致），模型走外置 junction。
+
+| 验证项 | 结果 |
+|---|---|
+| 解释器位于自身 `runtime` 内 | 通过（Python 3.12.9，`sys.prefix` 指向 runtime） |
+| numpy 2.5.5 / soundfile 0.14.0 / torch 2.14.1+cu130 / transformers 5.25.1 | 全部导入通过 |
+| GPU 真实 kernel（matmul + softmax） | 通过；RTX 5060 Laptop，CC 12.0；不依赖系统 CUDA Toolkit |
+| 模型靠 `<根>\models` 相对推导 | 通过（ASR 1.46 GB + Aligner 1.71 GB） |
+| 脱离 Resolve 端到端（`--file --no-inject`） | 通过：8 条字幕 |
+| 路径卫生（无 `D:\插件` / `C:\Users\*` 等开发机痕迹） | 通过 |
+| **合计** | **18 项全通过** |
+
+两种布局的入口实测：
+
+| 布局 | `run.cmd` | `vsctl.cmd` |
+|---|---|---|
+| 标准安装（临时目录） | 通过（`--help` 正常） | 通过（`status` 返回“未运行”） |
+| 开发布局（`D:\VoiceSwap`） | 通过（`--help` 正常） | 通过（`status` 读到 PID 5448） |
+
+### 产物
+
+| 文件 | 大小 |
+|---|---|
+| `installer\dist\VoiceSwap-Setup-1.1.1.exe` | 10,698,872 B，FileVersion / ProductVersion 均为 `1.1.1.0` |
+| `installer\dist\VoiceSwap-v1.1.1.zip` | 119,303 B（23 条目） |
+
+### 待办
+
+- [x] 提交 1.1.0.0 全部改动（此前“本轮改动尚未提交”）
+- [x] 清理 1.0.0 / 1.0.1 / 1.0.2 旧产物与 12 MB build 缓存
+- [x] 修复三处目录探测缺陷并重建安装包
+- [x] 新增独立性自检脚本并在临时目录跑通
+- [ ] 真机复核：新机器用 1.1.1 安装包全流程装一遍（安装器下载路径本轮未实测）
 
 ## 1.1.0.0 — 预写优先，官方文本零帧出现（2026-12-04）
 
@@ -69,7 +138,7 @@
 - [ ] Start TC 非零素材的时间码基准未验证（`build_doc()` 从 0 起算，官方文档说从片段 `Start TC` 起算）
 - [ ] 「从音频创建字幕」的字幕轨未二次复核（现场确认用的是我们的文本）
 - [ ] 官方输出不稳定（同一段音频两次结果不同）的原因未查
-- [ ] 本轮改动尚未提交
+- [x] 本轮改动已提交（提交 `1b522b6 feat(v1.1.0)`）
 
 ## 1.0.3.0 — 修复 CMD 闪动（2026-12-04）
 
@@ -113,4 +182,4 @@
 
 ## 最后更新
 
-2026-12-04（版本 1.1.0.0）
+2026-12-04（版本 1.1.1.0）

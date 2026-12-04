@@ -13,12 +13,17 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 程序目录：标准安装是 <根>\core，开发布局是 c 这个 junction（多半指向 01_核心）
+# 原先写死 ROOT\c\daemon.py，标准安装布局下没有 c，start 会直接失败。
+CORE = next((os.path.realpath(os.path.join(ROOT, n)) for n in ("core", "c")
+             if os.path.isdir(os.path.join(ROOT, n))),
+            os.path.join(ROOT, "core"))
 STOP = os.path.join(ROOT, "STOP")
 STATE = os.path.join(ROOT, "state")
 PID = os.path.join(STATE, "daemon.pid")
 STATUS = os.path.join(STATE, "status.lua")
 LOG = os.path.join(ROOT, "logs", "daemon.log")
-DAEMON = os.path.join(ROOT, "c", "daemon.py")
+DAEMON = os.path.join(CORE, "daemon.py")
 
 
 def _no_window():

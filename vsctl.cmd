@@ -9,4 +9,11 @@ if not defined PY (
   echo Cannot find Python runtime: %~dp0runtime\python.exe
   exit /b 1
 )
-"%PY%" -X utf8 "%~dp0s\vsctl.py" %*
+rem Entry script: standard install uses scripts\, dev layout uses the s junction.
+set "ENTRY=%~dp0scripts\vsctl.py"
+if not exist "%ENTRY%" set "ENTRY=%~dp0s\vsctl.py"
+if not exist "%ENTRY%" (
+  echo Cannot find vsctl.py: %~dp0scripts\vsctl.py
+  exit /b 1
+)
+"%PY%" -X utf8 "%ENTRY%" %*
