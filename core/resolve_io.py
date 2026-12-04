@@ -35,8 +35,17 @@ def resolve_running():
     """Resolve.exe 是否在进程表里。只用来区分"没开软件"和"软件拒绝脚本"。"""
     try:
         import subprocess
+        # 守护跑在 pythonw（无控制台）里，tasklist 是控制台程序：
+        # 不隐藏会每轮检测都闪一下黑窗口。跟 asr_engine.py 的 ffmpeg 调用保持一致。
+        si, flags = None, 0
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0          # SW_HIDE
+            flags = 0x08000000          # CREATE_NO_WINDOW
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Resolve.exe", "/NH"],
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=10,
+                           startupinfo=si, creationflags=flags)
     except Exception:
         return None            # 查不了就别下结论
     return b"Resolve.exe" in (r.stdout or b"")
