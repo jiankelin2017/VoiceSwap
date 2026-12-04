@@ -12,7 +12,9 @@
 ; 编译：先跑 build.bat 生成 dist\VoiceSwapSetupCore.exe，再由 ISCC 编译本文件。
 
 #define MyAppName "VoiceSwap"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
+; 产品对外版本用三段（文件名 / 开始菜单），exe 属性里补第四位构建号，遵守四段式 1.0.1.0
+#define MyAppBuildVersion "1.0.1.0"
 #define MyAppExe "VoiceSwapSetupCore.exe"
 #define MyAppPublisher "jiankelin2017"
 #define MyAppURL "https://github.com/jiankelin2017/VoiceSwap"
@@ -23,6 +25,8 @@ AppId={{7C3E2A61-4B7D-4F2E-9C1A-2D5B8E6F0A31}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
+VersionInfoVersion={#MyAppBuildVersion}
+VersionInfoProductVersion={#MyAppBuildVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}

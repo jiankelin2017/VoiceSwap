@@ -13,6 +13,30 @@
 
 P1 真机验证：25 分 34 秒素材，244 段 / 829 词写入成功，回读 37 段（Resolve 重排），文本是我们的。
 
+## 1.0.1 修复记录（2026-12-04）
+
+现象：面板显示「连不上 Resolve」，点「启动」没有任何反应。
+
+原因是启动链条第一环就断了，与 Resolve 接口无关：
+
+| 环节 | 实际状态 |
+|---|---|
+| 解释器 | `<安装目录>\runtime` 不存在；`daemon.cmd` / `run.cmd` / `paths.json` 全部指向已删除的 `D:\AsrSubs\runtime` |
+| 面板 | 已装的是旧版，只找 `runtime\Scripts\pythonw.exe`，不含 embeddable 布局的 `runtime\pythonw.exe` |
+| 启动动作 | `start` 失败不报错，面板继续读上一次的旧状态，于是永远显示"连不上" |
+| Resolve 接口 | 正常（用系统 Python 3.12 直接 `scriptapp("Resolve")` 可拿到工程） |
+
+修法（四处一起改，缺一处下次照旧）：
+
+1. `run.cmd` / `daemon.cmd` 改为按 `%~dp0runtime` 查找，兼容 venv 与 embeddable 两种布局，支持 `VOICESWAP_PYTHON`；
+2. 面板 `find_py()` 找不到时返回 nil，点「启动」直接提示缺什么；并加 12 秒启动失败判定；
+3. `resolve_io.connect()` 失败时区分四类原因（API 目录 / DLL / 导入 / 软件未运行或拒绝脚本），写进 `LAST_ERROR`，守护进程只在原因变化时详细记一次；
+4. 安装器：按 `nvidia-smi` 的 compute_cap 选 torch 通道（CC ≥ 12.0 走 cu130），装完用真实 GPU 运算验收；`deploy()` 尊重已有 `c` / `s` junction，不再往不被执行的目录铺代码。
+
+附带发现（同源问题，已一并处理）：cu126 版 torch 在 RTX 50 系（sm_120）上
+`import torch` 与 `cuda.is_available()` 都正常，但一做运算就报 "no kernel image is available"，
+属于"看起来装好了、其实用不了 GPU"。安装器现在会真实跑一次 kernel 再判成功。
+
 ## 待做
 
 | 阶段 | 目标 | 关键点 | 预估 |

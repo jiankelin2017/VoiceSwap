@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """把 installer/ 和 payload/ 打成一个免安装 zip（不需要 PyInstaller / Inno Setup）。
 
-产物：dist/VoiceSwap安装包.zip
+产物：dist/VoiceSwap-v<版本>.zip
+版本号取自 VoiceSwap.iss 的 MyAppVersion，避免两处各写一个数字。
 解压后双击「install.bat」即可（会调 install.py 下载模型并部署）。
 """
 import os
@@ -11,7 +12,23 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DIST = os.path.join(HERE, "dist")
-OUT = os.path.join(DIST, "VoiceSwap安装包.zip")
+
+
+def app_version():
+    """从 Inno 脚本里读 MyAppVersion，读不到就退回 0.0.0（只影响文件名）。"""
+    iss = os.path.join(HERE, "VoiceSwap.iss")
+    try:
+        with open(iss, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("#define MyAppVersion") and '"' in s:
+                    return s.split('"')[1]
+    except OSError:
+        pass
+    return "0.0.0"
+
+
+OUT = os.path.join(DIST, "VoiceSwap-v%s.zip" % app_version())
 
 FILES = [
     ("install.py", "install.py"),
