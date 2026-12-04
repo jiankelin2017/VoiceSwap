@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""VoiceSwap 守护进程控制（无界面）：start / stop / status / restart。
+
+面板去掉之后，守护进程只靠开机自启 + 这里控制。
+    python vsctl.py start     启动（后台无窗口）
+    python vsctl.py stop      停止（写 STOP 文件，识别中则等当前素材结束）
+    python vsctl.py status    看状态与最近日志
+    python vsctl.py restart   停 → 等它退出 → 启
+"""
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STOP = os.path.join(ROOT, "STOP")
+STATE = os.path.join(ROOT, "state")
+PID = os.path.join(STATE, "daemon.pid")
+STATUS = os.path.join(STATE, "status.lua")
+LOG = os.path.join(ROOT, "logs", "daemon.log")
+DAEMON = os.path.join(ROOT, "c", "daemon.py")
+
+
+def _no_window():
+    si, flags = None, 0
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        flags = 0x08000000
+    return si, flags
+
+
+def find_pythonw():
+    cands = [os.path.join(ROOT, "runtime", "Scripts", "pythonw.exe"),
+             os.path.join(ROOT, "runtime", "pythonw.exe")]
+    env = os.environ.get("VOICESWAP_PYTHON")
+    if env:
+        cands.append(env)
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def running_pid():
+    """守护进程是否在跑；返回 PID 或 0。"""
+    try:
+        with open(PID, "r", encoding="utf-8") as f:
+            pid = int((f.read() or "0").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+    if pid <= 0:
+        return 0
+    si, flags = _no_window()
+    try:
+        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+                           capture_output=True, timeout=15,
+                           startupinfo=si, creationflags=flags)
+        out = (r.stdout or b"").decode("utf-8", "replace").lower()
+    except Exception:
+        return pid          # 查不了就别下结论
+    return pid if "python" in out else 0
+
+
+def cmd_start():
+    if os.path.exists(STOP):
+        os.remove(STOP)
+    pid = running_pid()
+    if pid:
+        print("守护已在运行（PID %d）" % pid)
+        return 0
+    py = find_pythonw()
+    if not py:
+        print("找不到运行时：%s\\runtime\\pythonw.exe（或设 VOICESWAP_PYTHON）" % ROOT)
+        return 1
+    si, flags = _no_window()
+    subprocess.Popen([py, "-X", "utf8", DAEMON], cwd=ROOT,
+                     startupinfo=si, creationflags=flags)
+    for _ in range(20):
+        time.sleep(0.5)
+        pid = running_pid()
+        if pid:
+            break
+    print("已启动守护（PID %s）" % (pid or "?"))
+    return 0
+
+
+def cmd_stop():
+    with open(STOP, "w", encoding="utf-8") as f:
+        f.write("stop\n")
+    print("已写 STOP 文件：守护会在下一轮退出（识别中则等当前素材结束）")
+    return 0
+
+
+def cmd_status():
+    pid = running_pid()
+    print("守护：%s" % (("运行中 PID %d" % pid) if pid else "未运行"))
+    if os.path.exists(STOP):
+        print("STOP 文件：存在（守护不会启动，先删掉它或用 start）")
+    try:
+        with open(STATUS, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    print("  " + line)
+    except OSError:
+        print("  （没有状态文件）")
+    try:
+        with open(LOG, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-12:]
+        print("最近日志：")
+        for ln in tail:
+            print("  " + ln.rstrip())
+    except OSError:
+        pass
+    return 0
+
+
+def cmd_restart():
+    cmd_stop()
+    for _ in range(60):
+        time.sleep(1.0)
+        if not running_pid():
+            break
+    return cmd_start()
+
+
+def main():
+    cmd = (sys.argv[1] if len(sys.argv) > 1 else "status").strip().lower()
+    return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
+            "restart": cmd_restart}.get(cmd, cmd_status)()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,5 +11,10 @@
  "strip_punct": true,
  "mode_folder": true,
  "mode_native": true,
- "srt_export": true
+ "srt_export": true,
+ "idle_unload_sec": 300,
+ "prewrite": true,
+ "placeholder": true,
+ "placeholder_text": "（识别中…）",
+ "refresh_mode": "page"
 }

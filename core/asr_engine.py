@@ -82,6 +82,29 @@ ALIGNER_LANGS = frozenset({
     "Italian", "Japanese", "Korean", "Portuguese", "Russian", "Spanish",
 })
 
+# ── 性能：短片段不做词语级对齐 ────────────────────────────────────────
+# 0.6B 对齐器对【每个】片段都要跑一遍 forward。实测 47 分钟素材 309 段，
+# 对齐占了总耗时的三成以上；而几秒钟的短片段用「按字数比例估时」落地
+# 没有区别（Resolve 本来就会重新分段）。开启后只有长片段才调对齐器。
+#   · 片段时长 ≥ ALIGN_MIN_SEG_SEC  → 对齐
+#   · 或文本长度 ≥ ALIGN_MIN_CHARS  → 对齐
+# 想要恢复旧行为（全部对齐），把 ALIGN_ON_DEMAND 设 False。
+ALIGN_ON_DEMAND = True
+ALIGN_MIN_SEG_SEC = 8.0
+ALIGN_MIN_CHARS = 40
+
+# ── 性能：生成长度按音频时长封顶 ──────────────────────────────────────
+# 原来写死 max_new_tokens=1024。一个 0.85 秒的退化片段可以一路生成到 1024，
+# 实测一次「拆分重试」就烧掉 68 秒（占整条素材的 19%）。
+# 按「每秒语音最多出多少 token」封顶，正常片段完全不受影响。
+MAX_TOKENS_PER_SEC = 12
+MAX_TOKENS_BASE = 64
+
+# ── 性能：单片段（含拆分重试）的时间预算 ──────────────────────────────
+# 超过预算就不再拆分重试，直接降级为比例估算：宁可这一段时间轴粗一点，
+# 也不让一个坏片段拖垮整条素材。
+SEG_TIME_BUDGET_SEC = 12.0
+
 # 界面上的「自动识别」。★ 必须规范化为 None：transformers 的
 # resolve_language() 只接受语言代码或全名，传字符串 "Auto" 会直接抛
 # ValueError（"Unsupported language: 'Auto'"）。
@@ -438,9 +461,10 @@ def _silero_segments(audio, sr, max_len, min_gap, pad, min_speech):
     """用 silero-vad 切分；不可用/出错返回 None（调用方自动回退能量法）。
 
     ★ 为什么是"可选"而不是"必须"：
-      silero-vad 是个独立 pip 包（自带模型文件，不联网）。安装器默认不装它
-      —— 它是几十 MB 的额外体积，且老用户升级时不会自动补装。所以做成
-      「装了就用、没装就回退」，两条路都不影响主流程。
+      silero-vad 是个独立 pip 包（自带模型文件，不联网）。安装器会把它和
+      numpy / soundfile / transformers 一起装进 runtime 并做导入校验；但用
+      `--skip-runtime` / `--skip-torch` 复用现成运行时、或手工搭的环境里可能
+      没有。所以做成「装了就用、没装就回退能量法」，两条路都不影响主流程。
     """
     if not _SILERO["tried"]:
         _SILERO["tried"] = True
@@ -1059,7 +1083,12 @@ def _audio_sig(path):
 def _seg_sig(model_path, lang, prompt):
     import hashlib
     h = hashlib.md5()
-    for part in (str(model_path), str(lang), str(prompt)):
+    # ★ 缓存格式版本 + 对齐策略：这两项变了，旧缓存里的 words/时间戳就
+    #   不再代表当前行为（比如改成"短片段不对齐"之后，旧缓存仍带着旧
+    #   词边界）。带上它们，改配置后自动作废旧缓存，不会拿旧结果冒充新行为。
+    for part in ("v3", "align=%d/%g/%d" % (1 if ALIGN_ON_DEMAND else 0,
+                                           ALIGN_MIN_SEG_SEC, ALIGN_MIN_CHARS),
+                 str(model_path), str(lang), str(prompt)):
         h.update(part.encode("utf-8", "replace"))
         h.update(b"\x00")
     return h.hexdigest()[:16]
@@ -1997,6 +2026,40 @@ class Engine:
                 self.log(f"  跳过（将用比例估算时间轴）: {type(e).__name__}: {str(e)[:160]}")
         else:
             self.log("对齐模型: 已关闭（按字数比例估算时间轴）")
+        self.loaded = True
+
+    def unload(self):
+        """释放模型占用的显存/内存，返回释放的 MB（估不出来就是 0）。
+
+        由 daemon 在空闲一段时间后调用：实测两个 0.6B 模型跑完常驻约 3.6 GB
+        显存，不释放的话 Resolve 再点官方转录就顶到 8 GB 上限了。
+        只做释放，不做状态判断；下次识别会重新 load()。
+        """
+        if not getattr(self, "loaded", False):
+            return 0
+        freed = 0
+        try:
+            import torch
+            if getattr(self, "device", "") == "cuda" and torch.cuda.is_available():
+                freed = int(torch.cuda.memory_allocated() // (1024 * 1024))
+        except Exception:
+            freed = 0
+        # 先断开引用，再让 GC 回收，最后把缓存还给驱动
+        self.asr_model = None
+        self.asr_proc = None
+        self.align_model = None
+        self.align_proc = None
+        self.align_timestamp_token_id = 0
+        self.loaded = False
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        return freed
 
     def _to_device(self, inputs):
         import torch
@@ -2024,12 +2087,17 @@ class Engine:
             audio=audio, language=[language], prompt=[prompt])
         inputs = self._to_device(inputs)
         stopper = _RepeatStopper()
+        # ★ 生成长度按时长封顶：0.85 秒的片段最多给 64+10 个 token，
+        #   彻底堵住「退化片段一路生成到 1024」这条路（实测一次烧 68 秒）。
+        seg_dur = (len(audio) / float(sr)) if sr else 0.0
+        max_new = int(seg_dur * MAX_TOKENS_PER_SEC) + MAX_TOKENS_BASE
+        max_new = max(32, min(1024, max_new))
         try:
-            out = self.asr_model.generate(**inputs, max_new_tokens=1024,
+            out = self.asr_model.generate(**inputs, max_new_tokens=max_new,
                                           stopping_criteria=[stopper])
         except TypeError:
             # 老版本 transformers 不认 stopping_criteria 关键字时的退路
-            out = self.asr_model.generate(**inputs, max_new_tokens=1024)
+            out = self.asr_model.generate(**inputs, max_new_tokens=max_new)
         gen = out[:, inputs["input_ids"].shape[1]:]
         texts = self.asr_proc.tokenizer.batch_decode(gen, skip_special_tokens=True)
         raw = (texts[0] if texts else "").strip()
@@ -2144,6 +2212,19 @@ class Engine:
         }
         self._cache_dirty = True
 
+    def _need_align(self, seg_dur, text):
+        """这个片段值不值得跑 0.6B 对齐器。
+
+        实测：309 段里绝大多数只有几秒、一两句话，做词级对齐对最终落地
+        没有区别（Resolve 反正会重新分段），却要付一次完整 forward。
+        所以只有「够长」或「字够多」的片段才对；其余按字数比例估时。
+        """
+        if not ALIGN_ON_DEMAND:
+            return True
+        if seg_dur >= ALIGN_MIN_SEG_SEC:
+            return True
+        return len(text or "") >= ALIGN_MIN_CHARS
+
     def _process_segment(self, audio, sr, st, en, lang, prompt, max_chars,
                          strip_all_punct, trim_punct, depth=0, split_pause=0.0):
         """处理单个语音片段 → 字幕块列表
@@ -2162,6 +2243,7 @@ class Engine:
         if len(seg) < sr * 0.1:
             return []
         seg_dur = len(seg) / sr
+        t0 = time.time()          # 本片段（含拆分重试）的耗时起点
 
         # ★ v4.8.23：电平极低的片段不进模型。VAD 已经尽量挡了，但音乐、
         #   电流声这类"有能量没人声"的段仍会漏进来，模型就会编字。
@@ -2188,7 +2270,8 @@ class Engine:
         if not text:
             # 空结果（含复读/异常作废）：也走一次拆分重试 —— 两半各自
             # 有机会出正常结果；重试仍空才真正放弃这个片段。
-            if depth == 0 and (en - st) >= 1.0:
+            if (depth == 0 and (en - st) >= 1.0
+                    and (time.time() - t0) < SEG_TIME_BUDGET_SEC):
                 self.retried_segments += 1
                 self.log("  片段 %.1f~%.1fs 无有效文本，拆分重试" % (st, en))
                 mid = (st + en) / 2.0
@@ -2213,7 +2296,9 @@ class Engine:
         if not sents:
             return []
 
-        if USE_ALIGNER and align_lang in ALIGNER_LANGS:
+        want_align = (USE_ALIGNER and align_lang in ALIGNER_LANGS
+                      and self._need_align(seg_dur, text))
+        if want_align:
             words = self.align_segment(seg, text, align_lang)
             ok, why = check_alignment(words, seg_dur) if words else (False, "没有结果")
             if ok:
@@ -2233,7 +2318,10 @@ class Engine:
                                     max_chars)
 
             # ── 空洞检测重试：一分为二，各自重新识别 + 对齐 ──
-            if depth == 0 and (en - st) >= 1.0:
+            # ★ 性能：本段已经超预算就不再拆 —— 拆开是两次完整识别 + 对齐，
+            #   坏片段会越拆越慢（实测一次重试烧掉 68 秒）。
+            over_budget = (time.time() - t0) >= SEG_TIME_BUDGET_SEC
+            if depth == 0 and (en - st) >= 1.0 and not over_budget:
                 self.retried_segments += 1
                 self.log("  片段 %.1f~%.1fs 对齐不合格（%s），拆分重试" % (st, en, why))
                 mid = (st + en) / 2.0
@@ -2245,9 +2333,19 @@ class Engine:
                 if parts:
                     return parts
             else:
-                self.log("  片段 %.1f~%.1fs 对齐不合格（%s），改用比例估算" % (st, en, why))
+                self.log("  片段 %.1f~%.1fs 对齐不合格（%s），改用比例估算%s"
+                         % (st, en, why, "（已超时预算）" if over_budget else ""))
+            self.fallback_segments += 1
+        elif USE_ALIGNER and align_lang in ALIGNER_LANGS:
+            # ★ 性能：短片段主动跳过对齐 —— 直接按字数比例估时。
+            #   日志只打前几条，免得 300 段刷屏；总数在 run() 结束时汇总。
+            self.skipped_align += 1
+            if depth == 0 and self.skipped_align <= 3:
+                self.log("  片段 %.1f~%.1fs 时长 %.1fs / %d 字，跳过对齐（比例估时）"
+                         % (st, en, seg_dur, len(text)))
+        else:
+            self.fallback_segments += 1
 
-        self.fallback_segments += 1
         self._cache_put(key, text, align_lang, None)
         return self._timed(sents, None, st, en, split_pause, max_chars)
 
@@ -2292,6 +2390,7 @@ class Engine:
         self.aligned_segments = 0
         self.retried_segments = 0
         self.fallback_segments = 0
+        self.skipped_align = 0        # 短片段主动跳过对齐（性能优化）
 
         blocks = []
         ctx = ""          # 跨窗上下文粘滞：前一窗已接受文本的尾部
@@ -2351,6 +2450,9 @@ class Engine:
             self.log("对齐结果：%d 段词语级对齐，%d 段拆分重试，%d 段降级为比例估算"
                      % (self.aligned_segments, self.retried_segments,
                         self.fallback_segments))
+            if self.skipped_align:
+                self.log("  另有 %d 段为短片段，按比例估时（跳过对齐）"
+                         % self.skipped_align)
 
         # ★ 有片段抛异常就必须说出来。"片段失败"N 行 + "完成 0 条字幕" 之间
         #   隔着几十行对齐日志，用户最先看到的是最后那句"没有声音"。

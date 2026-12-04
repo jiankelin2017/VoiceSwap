@@ -316,13 +316,35 @@ def validate(doc, fps):
 
 
 # ── 写入 Resolve ────────────────────────────────────────────────────
+def _readback_segments(item):
+    """读回一个媒体项的转录段数；读不到返回 0，调用出错返回 -1。
+
+    ★ 时间线媒体项的转录可能只在其中一种读法里可见（实测：新建时间线是嵌套读
+      GetTranscription(True) 能读到、普通读恒为 None；旧时间线正好相反），所以
+      先试嵌套读再退回普通读。素材媒体项两种读法都能读到。
+      只看 SetTranscription 的返回值会把"写成功"和"没写进去"混为一谈。
+    """
+    for args in ((True,), ()):
+        try:
+            tr = item.GetTranscription(*args)
+        except TypeError:
+            continue
+        except Exception:
+            return -1
+        if isinstance(tr, dict):
+            return len(tr.get("segments") or [])
+        return 0
+    return -1
+
+
 def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=print):
     """把已经组好的转录 doc 写进 Resolve（素材项 + 时间线媒体项）。
 
     backup_key 用于给旧转录备份命名；media 为 None 时取时间线第一个片段的素材。
     """
     out = {"ok": False, "segments": 0, "words": 0, "media": "",
-           "timeline_item": False, "skipped": skipped, "backup": "", "err": ""}
+           "timeline_item": False, "timeline_item_readback": 0,
+           "skipped": skipped, "backup": "", "err": ""}
 
     issues = validate(doc, fps)
     if issues:
@@ -373,17 +395,29 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
         out["err"] = "SetTranscription 返回 False（非 Studio / 结构被拒 / 媒体被占用）"
         return out
 
-    # 时间线媒体项上也写一份（面板读的是它，GetTranscription(True) 也读它）
+    # 时间线媒体项上也写一份。实测面板读的是【素材媒体项】：素材项被官方转录覆盖后
+    # 面板立刻显示官方文本，而时间线媒体项里仍是我们的。所以这份只是让时间线级
+    # 接口（GetTranscription(True)）也能看到我们的文本。
     # 媒体池"监视文件夹"里的素材可能不在任何时间线上，这时 tl 为 None。
+    # ★ 写完读回校验一遍（先嵌套读再普通读），只看返回值会漏掉"写不进去"。
     try:
         tli = tl.GetMediaPoolItem() if tl is not None else None
         if tli is not None and hasattr(tli, "SetTranscription"):
             out["timeline_item"] = bool(tli.SetTranscription(doc))
+            if out["timeline_item"]:
+                n = _readback_segments(tli)
+                out["timeline_item_readback"] = n
+                if n <= 0:
+                    log("[transcription] 时间线媒体项写入后读回为空（不影响面板：面板读的是素材媒体项）")
     except Exception as e:
         log("[transcription] 写时间线媒体项失败（不影响素材级）：%s" % e)
 
-    log("[transcription] 写入完成：%d 段 / %d 词；素材=%s"
-        % (out["segments"], out["words"], out["media"]))
+    tli_state = "未写"
+    if out.get("timeline_item"):
+        n = out.get("timeline_item_readback", -1)
+        tli_state = ("已写，读回 %d 段" % n) if n > 0 else "已写但读回为空"
+    log("[transcription] 写入完成：%d 段 / %d 词；素材=%s；时间线媒体项=%s"
+        % (out["segments"], out["words"], out["media"], tli_state))
     return out
 
 

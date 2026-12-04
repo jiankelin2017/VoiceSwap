@@ -33,6 +33,7 @@ copy /y "..\core\*.py" "payload\core\" >nul
 copy /y "..\scripts\*.py" "payload\scripts\" >nul
 copy /y "..\ui\VoiceSwap.lua" "payload\" >nul
 copy /y "..\run.cmd" "payload\" >nul
+copy /y "..\vsctl.cmd" "payload\" >nul
 if exist "..\config.example.json" copy /y "..\config.example.json" "payload\" >nul
 rem count with python: "for /f ... | find /c" hangs when stdin is not a console
 "%PY%" -c "import os;print('      files:', sum(len(f) for _,_,f in os.walk('payload')))"
