@@ -34,7 +34,8 @@ copy /y "..\scripts\*.py" "payload\scripts\" >nul
 copy /y "..\ui\VoiceSwap.lua" "payload\" >nul
 copy /y "..\run.cmd" "payload\" >nul
 if exist "..\config.example.json" copy /y "..\config.example.json" "payload\" >nul
-for /f %%C in ('dir /b /s payload ^| find /c /v ""') do echo       files: %%C
+rem count with python: "for /f ... | find /c" hangs when stdin is not a console
+"%PY%" -c "import os;print('      files:', sum(len(f) for _,_,f in os.walk('payload')))"
 
 echo [2/4] zip package
 "%PY%" -X utf8 make_zip.py

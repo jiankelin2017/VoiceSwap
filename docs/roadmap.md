@@ -37,6 +37,24 @@ P1 真机验证：25 分 34 秒素材，244 段 / 829 词写入成功，回读 3
 `import torch` 与 `cuda.is_available()` 都正常，但一做运算就报 "no kernel image is available"，
 属于"看起来装好了、其实用不了 GPU"。安装器现在会真实跑一次 kernel 再判成功。
 
+打包侧同日修的两处：
+
+- `build.bat` 里 `for /f ... dir /b /s payload | find /c` 在非交互（stdin 不是控制台）时**会卡死**，
+  实测停在这一行七分钟不动；已改成用 Python 数文件数。
+- 免安装 zip 原来固定叫 `VoiceSwap安装包.zip`，与 Release 上的 `VoiceSwap-v<版本>.zip` 对不上；
+  现在文件名里的版本号直接读 `VoiceSwap.iss` 的 `MyAppVersion`，不再两处各写一个数字。
+- `VoiceSwap.iss` 补 `VersionInfoVersion` / `VersionInfoProductVersion` = `1.0.1.0`，
+  exe 属性里能看到四段式构建号（1.0.0 那版这两项是空的）。
+
+1.0.1 产物（2026-12-04 12:51 构建）：
+
+| 文件 | 大小 |
+|---|---|
+| `installer\dist\VoiceSwap-Setup-1.0.1.exe` | 10,685,183 B |
+| `installer\dist\VoiceSwap-v1.0.1.zip` | 102,944 B（21 条目） |
+| `installer\dist\VoiceSwapSetupCore.exe` | 8,834,109 B（内嵌安装核心） |
+
+
 ## 待做
 
 | 阶段 | 目标 | 关键点 | 预估 |
