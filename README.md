@@ -148,7 +148,7 @@ D:\VoiceSwap\vsctl.cmd restart    :: 停 → 等它退出 → 启
 
 ## 8. 安装与卸载
 
-**方式一：安装包（推荐）**（`VoiceSwap-Setup-1.1.0.exe`，约 10 MB）：
+**方式一：安装包（推荐）**（`VoiceSwap-Setup-1.1.1.exe`，约 10 MB）：
 
 ```
 双击 exe → 选目录（默认 D:\VoiceSwap，必须纯 ASCII）→ 安装
@@ -165,7 +165,7 @@ D:\VoiceSwap\vsctl.cmd restart    :: 停 → 等它退出 → 启
 - torch 装完会用**真实的 GPU 运算**验一遍，不通过就换通道；
 - 模型三个源依次尝试：ModelScope → hf-mirror → HuggingFace，支持断点续传，已存在则跳过。
 
-**方式二：免安装 zip**（`VoiceSwap-v1.1.0.zip`，约 112 KB）：解压后双击 `install.bat`，
+**方式二：免安装 zip**（`VoiceSwap-v1.1.1.zip`，约 117 KB）：解压后双击 `install.bat`，
 流程与上面第 1~6 步完全相同，参数可用 `--base` / `--skip-models` / `--skip-torch` /
 `--no-menu` / `--no-autostart`（`--menu` 仍可用，等同默认）。
 
@@ -207,6 +207,26 @@ D:\VoiceSwap\vsctl.cmd restart    :: 停 → 等它退出 → 启
   最常见的“起不来”，修法见第 14 节；
 - 磁盘占用：程序与运行时约 2~3 GB，模型约 3.2 GB。
 
+**目录布局（两种都支持）**：
+
+| 布局 | 程序目录 | 命令行入口 |
+|---|---|---|
+| 标准安装 | `<根>\core` + `<根>\scripts` | `run.cmd` / `vsctl.cmd` 直接用 |
+| 开发布局 | `<根>\c` → `01_核心`、`<根>\s` → `02_脚本`（junction） | 同一组脚本自动回退到 `c` / `s` |
+
+1.1.1 之前这里有个坑：`vsctl.cmd` 只认 `s\`，而 `scripts\*.py` 只认 `../core`——
+两种布局各坏一半（新机器上 `vsctl` 直接报“找不到文件”，开发机上 `--file` 报
+`ModuleNotFoundError`）。现在两边都查、查到哪个用哪个，并用 `realpath` 解开 junction 再拼路径。
+
+**独立性自检**（换机器、搬目录、改运行时之后跑一遍）：
+
+```bat
+<安装目录>\runtime\python.exe -X utf8 <安装目录>\tests\test_standalone.py --base <安装目录> --audio 一段带人声的音频.mp3
+```
+
+检查六组：解释器位置、依赖版本、GPU 真实 kernel、模型权重、脱离 Resolve 出 SRT、路径卫生。
+全通过时退出码为 0。`--skip-e2e` 只查前四组，`--quiet` 只打结果表。
+
 ---
 
 ## 11. 项目结构
@@ -217,7 +237,7 @@ scripts/     命令行入口（识别、注入、重计时、落轨、格式探�
 ui/          Resolve 菜单脚本（Fusion 控制台窗口；安装器默认安装，--no-menu 跳过）
 installer/   一键安装 / 卸载 / 打包（zip、PyInstaller、Inno Setup）
 docs/        路线图
-tests/       单元测试
+tests/       单元测试与独立性自检（test_standalone.py）
 ```
 
 ## 12. 开发
@@ -226,6 +246,9 @@ tests/       单元测试
 :: 单元测试（不需要 Resolve）
 python tests\test_core.py
 python tests\test_retime.py
+
+:: 独立性自检（用待验证的那份运行时跑，不是系统 Python）
+runtime\python.exe -X utf8 tests\test_standalone.py --base . --audio 样本.mp3
 
 :: 打安装包（zip 总能成功；装了 PyInstaller / Inno Setup 才会有 exe 和向导包）
 cd installer
@@ -273,6 +296,7 @@ type D:\VoiceSwap\logs\daemon.log
 ## 15. 变更记录
 
 | 版本 | 内容 |
+| **1.1.1**（即 1.1.1.0） | 修「两种目录布局各坏一半」：`vsctl.cmd` 原先只认 `s\`（开发布局的 junction），`scripts\*.py` 原先只认 `../core`（标准安装布局），`vsctl.py` 又把守护路径写死成 `<根>\c\daemon.py`；结果新机器上 `vsctl` 报「找不到 vsctl.py」、开发机上 `--file` 报 `ModuleNotFoundError`。现在三处都按 `core`/`c`、`scripts`/`s` 依次探测，并用 `realpath` 解开 junction 再拼路径；删除不在任何安装清单里的孤儿文件 `daemon.cmd`；新增 `tests\test_standalone.py` 独立性自检（解释器 / 依赖 / GPU 真实 kernel / 模型权重 / 脱离 Resolve 出 SRT / 路径卫生），临时目录模拟干净机器实测 18 项全通过、端到端 8 条字幕 |
 | **1.1.0**（即 1.1.0.0） | 预写优先，官方文本零帧出现：时间线素材先写占位再识别；守护无条件关闭工程「说话人检测」；识别结果缓存（官方任务期间只识别不写）；写完用 `OpenPage` 往返刷新面板（`refresh_mode`）；保留自定义 Lua 面板（安装器默认安装，`--no-menu` 跳过），新增 `vsctl.cmd` 命令行启停；面板按模式分组，模式专属开关（监视文件夹名、素材上色、预写优先、识别中占位、写完刷新）都进了面板；`inject_doc` 给时间线媒体项写入加读回校验。真机验证：占位 → 识别 → 写入 → 刷新全链路通过；官方 API 与 UI「转录」都没有启动新任务，「从音频创建字幕」用的是我们的文本 |
 |---|---|
 | **1.0.3**（即 1.0.3.0） | 修「开机/后台 CMD 黑窗口闪动」：`resolve_running()` 调 `tasklist` 时按 `asr_engine.py` 既有模式加 `STARTUPINFO` + `SW_HIDE` + `CREATE_NO_WINDOW`，消除守护每轮检测闪窗；`core\resolve_io.py` 与 `installer\payload\core\resolve_io.py` 两份同步修复，保证新环境安装包不再带入该问题 |

@@ -20,7 +20,11 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CORE = os.path.join(os.path.dirname(HERE), "core")
+# 程序目录：标准安装是 <根>\core，开发布局是 c 这个 junction（多半指向 01_核心）
+_ROOT = os.path.dirname(HERE)
+CORE = next((os.path.realpath(os.path.join(_ROOT, n)) for n in ("core", "c")
+             if os.path.isdir(os.path.join(_ROOT, n))),
+            os.path.join(_ROOT, "core"))
 sys.path.insert(0, CORE)
 
 import asr_engine  # noqa: E402
