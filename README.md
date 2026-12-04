@@ -148,6 +148,24 @@ D:\VoiceSwap\vsctl.cmd restart    :: 停 → 等它退出 → 启
 
 ## 8. 安装与卸载
 
+**下载地址**：<https://github.com/jiankelin2017/VoiceSwap/releases>
+
+每个版本在该页面挂两个资产，按需取一个即可，两者装出来的结果完全相同：
+
+| 资产 | 大小 | 形态 |
+|---|---|---|
+| `VoiceSwap-Setup-1.1.1.exe` | 10,698,872 B | Inno Setup 安装包 |
+| `VoiceSwap-v1.1.1.zip` | 119,303 B | 免安装，解压后跑 `install.bat` |
+
+校验和（`certutil -hashfile <文件> SHA256` 可复核）：
+
+```
+839a6e090613a5a193def109dc500e5d1e22114beff902c0ed8b4114c8b21aa9  VoiceSwap-Setup-1.1.1.exe
+cc1c5814a31d3109727983efaf3d41dad9c5d9ac227c73bb96ac1e5535b52a7f  VoiceSwap-v1.1.1.zip
+```
+
+仓库的 `installer/dist/` 已列入 `.gitignore`，二进制只走 Release 资产，不进 git 历史。
+
 **方式一：安装包（推荐）**（`VoiceSwap-Setup-1.1.1.exe`，约 10 MB）：
 
 ```

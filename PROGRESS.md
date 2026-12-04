@@ -78,13 +78,28 @@
 | `installer\dist\VoiceSwap-Setup-1.1.1.exe` | 10,698,872 B，FileVersion / ProductVersion 均为 `1.1.1.0` |
 | `installer\dist\VoiceSwap-v1.1.1.zip` | 119,303 B（23 条目） |
 
+### 发布
+
+已发布到 GitHub Release：<https://github.com/jiankelin2017/VoiceSwap/releases/tag/v1.1.1>
+
+| 项 | 值 |
+|---|---|
+| tag | `v1.1.1` → `54c1ab7a90c250b9fc90bced6acdb40d015a1cf6` |
+| 资产 | `VoiceSwap-Setup-1.1.1.exe`（10,698,872 B）、`VoiceSwap-v1.1.1.zip`（119,303 B），状态均为 `uploaded` |
+| SHA256 | exe `839a6e09…21aa9`、zip `cc1c5814…52a7f`（全文见 README §8） |
+
+二进制不进 git 正文：`installer/dist/`、`installer/payload/`、`installer/build/` 均在 `.gitignore` 内，
+每个版本固定发一个 Release 挂 exe + zip 两个资产，与 `v1.0.0` / `v1.0.1` 的做法一致。
+
 ### 待办
 
 - [x] 提交 1.1.0.0 全部改动（此前“本轮改动尚未提交”）
 - [x] 清理 1.0.0 / 1.0.1 / 1.0.2 旧产物与 12 MB build 缓存
 - [x] 修复三处目录探测缺陷并重建安装包
 - [x] 新增独立性自检脚本并在临时目录跑通
+- [x] 发布 GitHub Release `v1.1.1`（exe + zip 两个资产）
 - [ ] 真机复核：新机器用 1.1.1 安装包全流程装一遍（安装器下载路径本轮未实测）
+- [ ] 把自检脚本接进 `installer\build.bat`，每次出包前自动跑一遍（目前靠手工执行）
 
 ## 1.1.0.0 — 预写优先，官方文本零帧出现（2026-12-04）
 
@@ -182,4 +197,4 @@
 
 ## 最后更新
 
-2026-12-04（版本 1.1.1.0）
+2026-12-04 21:20（版本 1.1.1.0，已发布 GitHub Release `v1.1.1`）
