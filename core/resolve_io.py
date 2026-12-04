@@ -28,11 +28,44 @@ LIB_CANDIDATES = [
 ]
 
 
+LAST_ERROR = ""   # 上一次 connect() 失败的具体原因（给调用方写日志/状态用）
+
+
+def resolve_running():
+    """Resolve.exe 是否在进程表里。只用来区分"没开软件"和"软件拒绝脚本"。"""
+    try:
+        import subprocess
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Resolve.exe", "/NH"],
+                           capture_output=True, timeout=10)
+    except Exception:
+        return None            # 查不了就别下结论
+    return b"Resolve.exe" in (r.stdout or b"")
+
+
 def connect(log=print):
+    """连上 Resolve。成功返回 app 对象；失败返回 None，并把原因写进 LAST_ERROR。
+
+    失败分四档，原来一律记成"连不上"，排障时看不出是软件没开还是脚本被关：
+      ① 脚本 API 目录 / fusionscript.dll 不在（安装位置不对或没装 Studio）
+      ② 导入 DaVinciResolveScript 失败（API 与软件版本不匹配、位数不对）
+      ③ scriptapp() 抛异常
+      ④ scriptapp() 返回 None（Resolve 没运行，或外部脚本权限没开）
+    """
+    global LAST_ERROR
+    LAST_ERROR = ""
+
+    def fail(msg):
+        global LAST_ERROR
+        LAST_ERROR = msg
+        log("连接 Resolve 失败：%s" % msg)
+        return None
+
+    if not os.path.isdir(API):
+        return fail("脚本 API 目录不存在：%s（Resolve 的「外部脚本」组件没装？）" % API)
     lib = next((p for p in LIB_CANDIDATES if os.path.exists(p)), None)
     if not lib:
-        log("找不到 fusionscript.dll：请先安装 Resolve Studio")
-        return None
+        return fail("找不到 fusionscript.dll（安装位置不在默认路径，"
+                    "可用 RESOLVE_SCRIPT_LIB 指定）")
     os.environ["RESOLVE_SCRIPT_API"] = API
     os.environ["RESOLVE_SCRIPT_LIB"] = lib
     mods = os.path.join(API, "Modules")
@@ -40,10 +73,18 @@ def connect(log=print):
         sys.path.insert(0, mods)
     try:
         import DaVinciResolveScript as dvr
-        return dvr.scriptapp("Resolve")
     except Exception as e:
-        log("连接 Resolve 失败：%s" % e)
-        return None
+        return fail("导入 DaVinciResolveScript 失败：%s: %s" % (type(e).__name__, e))
+    try:
+        rs = dvr.scriptapp("Resolve")
+    except Exception as e:
+        return fail("调用 scriptapp 抛异常：%s: %s" % (type(e).__name__, e))
+    if rs is None:
+        if resolve_running() is False:
+            return fail("Resolve 没有运行")
+        return fail("Resolve 在运行但拒绝了脚本连接（首选项 → 系统 → 常规 → "
+                    "「外部脚本使用」要设为「本地」，改完必须重启 Resolve）")
+    return rs
 
 
 def ctx(rs):

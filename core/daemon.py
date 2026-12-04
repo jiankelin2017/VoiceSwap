@@ -783,6 +783,7 @@ def main():
                  mode_folder=1 if cfg.get("mode_folder", True) else 0,
                  mode_native=1 if cfg.get("mode_native") else 0,
                  sink=str(cfg.get("sink") or "api"))
+    _LAST_WHY = ""            # 上一次"连不上"的原因，用于避免重复刷同样的详细日志
     while True:
         cfg = load_cfg()          # ★ 每轮重读：UI 改设置立即生效
         cfg = _apply_ui_toggle(cfg)
@@ -792,11 +793,18 @@ def main():
         try:
             rs = resolve_io.connect(log=log)
             if rs:
+                _LAST_WHY = ""
                 n, done, info = run_once(rs, worker, cfg, adopt=adopt)
                 log("本轮：检查 %d 个素材，处理 %d 个" % (n, done))
             else:
+                why = getattr(resolve_io, "LAST_ERROR", "") or "原因未知"
                 info = {"state": "连不上 Resolve"}
-                log("连不上 Resolve，稍后重试")
+                # 同一种原因只详细记一次，之后降级成一句话，免得日志被刷屏
+                if why != _LAST_WHY:
+                    _LAST_WHY = why
+                    log("连不上 Resolve：%s" % why)
+                else:
+                    log("连不上 Resolve（%s），稍后重试" % why)
         except Exception as e:
             info = {"state": "异常：%s" % e}
             log("本轮异常：%s: %s" % (type(e).__name__, e))

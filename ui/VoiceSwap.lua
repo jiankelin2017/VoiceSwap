@@ -37,15 +37,19 @@ local function find_py()
         local f = io.open(p, "rb")
         if f then f:close(); return p end
     end
-    return ROOT .. "\\runtime\\Scripts\\pythonw.exe"
+    return nil          -- 返回 nil 而不是猜一个路径：启动时要把"没装运行时"讲清楚
 end
 local PY = find_py()
 local DAEMON_PY = ROOT .. "\\c\\daemon.py"
 local AUTOSTART = (os.getenv("APPDATA") or "") ..
     "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\VoiceSwapDaemon.vbs"
 -- 开机自启用 VBS 隐藏启动；路径在运行时拼，避免写死某台机器
-local VBS = 'CreateObject("WScript.Shell").Run """' .. PY ..
-    '"" -X utf8 """' .. DAEMON_PY .. '""", 0, False' .. "\r\n"
+-- （PY 可能为 nil：没装运行时的时候这里要能安全返回 nil，而不是拼接报错）
+local function make_vbs()
+    if not PY then return nil end
+    return 'CreateObject("WScript.Shell").Run """' .. PY ..
+        '"" -X utf8 """' .. DAEMON_PY .. '""", 0, False' .. "\r\n"
+end
 
 local STYLE = {
     primary  = "background-color:#185FA5;color:#FFFFFF;border:none;border-radius:4px;padding:6px 16px;",
@@ -258,6 +262,7 @@ local function hint(msg, secs)
 end
 
 local doneCloseAt, lastDoneT = nil, 0
+local startedAt = nil      -- 点「启动」的时刻，用于 12 秒后判断是否真的起来了
 
 local MODE_LABELS = { FolderBtn = "文件夹转录", NativeBtn = "原生转录" }
 
@@ -350,6 +355,17 @@ local function refresh()
         end
     end
 
+    -- 点过「启动」后 12 秒内状态文件没刷新 → 判定没起来，直接说出来
+    if startedAt then
+        local fresh = st and tonumber(st.t) and tonumber(st.t) >= startedAt - 3
+        if fresh then
+            startedAt = nil
+        elseif os.time() - startedAt > 12 then
+            startedAt = nil
+            hint("启动失败：守护进程没起来，看 logs\\daemon.log 首行报错", 20)
+        end
+    end
+
     local ac = win:Find("AutoChk")
     if ac then ac.Checked = file_exists(AUTOSTART) end
     local sc = win:Find("StripChk")
@@ -413,14 +429,22 @@ end
 function win.On.StartBtn.Clicked(ev)
     if file_exists(STOPF) then os.remove(STOPF) end
     doneCloseAt, lastDoneT = nil, 0
-    hint("启动中…")
-    if file_exists(PY) and file_exists(DAEMON_PY) then
-        os.execute('start "" "' .. PY .. '" -X utf8 "' .. DAEMON_PY .. '"')
-    elseif file_exists(DAEMON) then
-        os.execute('start "VoiceSwap daemon" "' .. DAEMON .. '"')
-    else
-        hint("找不到 " .. DAEMON_PY)
+
+    -- ★ 先把"为什么起不来"说清楚：以前 python 路径不对时 start 静默失败，
+    --   面板一直显示上一次的旧状态，看起来就像"连不上"，极难定位。
+    if not PY then
+        hint("没找到 Python 运行时：" .. ROOT ..
+             "\\runtime\\pythonw.exe（重跑安装器，或设 VOICESWAP_PYTHON）", 25)
+        return
     end
+    if not file_exists(DAEMON_PY) then
+        hint("没找到守护进程脚本：" .. DAEMON_PY, 25)
+        return
+    end
+
+    hint("启动中…")
+    startedAt = os.time()
+    os.execute('start "" "' .. PY .. '" -X utf8 "' .. DAEMON_PY .. '"')
 end
 
 function win.On.StopBtn.Clicked(ev)
@@ -473,9 +497,15 @@ end
 function win.On.AutoChk.Clicked(ev)
     local chk = win:Find("AutoChk")
     if chk.Checked then
+        local vbs = make_vbs()
+        if not vbs then
+            chk.Checked = false
+            hint("没找到 Python 运行时，先修好运行时再设自启")
+            return
+        end
         local f = io.open(AUTOSTART, "wb")
         if f then
-            f:write(VBS)
+            f:write(vbs)
             f:close()
             hint("已设置开机自启（下次登录生效）")
         else

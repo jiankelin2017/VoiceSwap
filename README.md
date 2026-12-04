@@ -132,7 +132,7 @@ VoiceSwap 不碰 Resolve 的引擎（那是编译进程序的，没有接口）�
 
 ## 8. 安装与卸载
 
-**方式一：安装包（推荐）**（`VoiceSwap-Setup-1.0.0.exe`，约 10 MB）：
+**方式一：安装包（推荐）**（`VoiceSwap-Setup-1.0.1.exe`，约 10 MB）：
 
 ```
 双击 exe → 选目录（默认 D:\VoiceSwap，必须纯 ASCII）→ 安装
@@ -143,10 +143,13 @@ VoiceSwap 不碰 Resolve 的引擎（那是编译进程序的，没有接口）�
 ```
 
 - 运行时与模型都不打进 exe，安装时联网下载；
-- 有 NVIDIA 显卡时走 cu126 通道装 GPU 版 torch，失败自动回落 CPU 版；
+- 有 NVIDIA 显卡时先读显卡计算能力：**Blackwell（RTX 50 系，CC 12.0）走 cu130，
+  其余走 cu126**，都失败再回落 CPU 版 —— cu126 的包里没有 sm_120 内核，
+  装上去 `import torch` 能过、`cuda.is_available()` 也是 True，但一做运算就报错；
+- torch 装完会用**真实的 GPU 运算**验一遍，不通过就换通道；
 - 模型三个源依次尝试：ModelScope → hf-mirror → HuggingFace，支持断点续传，已存在则跳过。
 
-**方式二：免安装 zip**（`VoiceSwap-v1.0.0.zip`，约 94 KB）：解压后双击 `install.bat`，
+**方式二：免安装 zip**（`VoiceSwap-v1.0.1.zip`，约 94 KB）：解压后双击 `install.bat`，
 流程与上面第 1~6 步完全相同，参数可用 `--base` / `--skip-models` / `--skip-torch` /
 `--no-menu` / `--no-autostart`。
 
@@ -181,6 +184,8 @@ VoiceSwap 不碰 Resolve 的引擎（那是编译进程序的，没有接口）�
 - NVIDIA 显卡（CUDA），显存 ≥ 4 GB（1.7B 模型建议 ≥ 8 GB）；
 - 运行环境：安装包自动部署 Python 3.12.9 embeddable + torch 到 `<安装目录>\runtime`；
   已有环境可跳过，用环境变量 `VOICESWAP_RUNTIME` / `VOICESWAP_PYTHON` 指定；
+  **`<安装目录>\runtime` 里没有 `pythonw.exe` 时，面板点「启动」会直接报错**——这是
+  最常见的"连不上"，修法见第 14 节；
 - 磁盘占用：程序与运行时约 2~3 GB，模型约 3.2 GB。
 
 ---
@@ -218,7 +223,41 @@ build.bat
 
 ---
 
-## 14. 一句话总结
+## 14. 排障：面板显示「连不上」怎么查
+
+整条链是三段：**Fusion 面板 → 守护进程 → Resolve**。断在哪一段，现象不一样：
+
+| 现象 | 断在哪 | 处理 |
+|---|---|---|
+| 点「启动」立刻提示"没找到 Python 运行时" | 解释器不在 | 重跑安装器（`install.bat --skip-models`），或设 `VOICESWAP_PYTHON` 指向 `python.exe` |
+| 点「启动」12 秒后提示"守护进程没起来" | 解释器在，但脚本导入失败 | 看 `logs\daemon.log` 首行的 traceback |
+| 状态停在「连不上 Resolve」，点启动也没反应 | 守护进程根本没被拉起来 | 先确认 `runtime\pythonw.exe` 在不在（见上一行） |
+| 状态停在「连不上 Resolve」，但进程是活的 | Resolve 侧不通 | 看日志里 `连不上 Resolve：` 后面那句话 |
+| 「心跳中断（可能已退出）」 | 进程死了或被杀 | 重新点「启动」；反复出现就看日志 |
+
+`连不上 Resolve：` 后面只会是这四种原因之一：
+
+1. **脚本 API 目录不存在** —— Resolve 装得不完整，缺 `...\Support\Developer\Scripting`；
+2. **找不到 fusionscript.dll** —— 安装路径不在默认位置，设环境变量 `RESOLVE_SCRIPT_LIB`；
+3. **导入 DaVinciResolveScript 失败** —— API 文件与软件版本不匹配（或位数不对）；
+4. **Resolve 没有运行** / **在运行但拒绝脚本** —— 后者去「首选项 → 系统 → 常规 →
+   外部脚本使用」改成**本地**，改完必须重启 Resolve。
+
+排查顺序建议：先 `logs\daemon.log` 最后 30 行，再确认 `runtime\pythonw.exe` 存在，
+最后核对上面的首选项。
+
+---
+
+## 15. 变更记录
+
+| 版本 | 内容 |
+|---|---|
+| **1.0.1**（即 1.0.1.0） | 修「面板显示连不上、点启动没反应」：面板找不到解释器时明确报错并在 12 秒后判定启动失败；`run.cmd` / `daemon.cmd` 不再写死旧路径，改按 `<安装目录>\runtime` 兼容 venv 与 embeddable 两种布局；`connect()` 失败时区分四种原因写进日志；安装器按显卡计算能力选 torch 通道（Blackwell 走 cu130）并用真实 GPU 运算验收；安装器尊重 c / s 已有的 junction，不再往无人执行的目录铺代码 |
+| 1.0.0 | 首个发布：本地 Qwen3-ASR 转录写入、两种工作模式、控制台面板、安装包与免安装 zip |
+
+---
+
+## 16. 一句话总结
 
 **它不改变你怎么剪片，只改变你看到的文字。**
 官方按钮照点、粗剪照用、落轨照做——文字换成识别更准、没有标点的那一份。

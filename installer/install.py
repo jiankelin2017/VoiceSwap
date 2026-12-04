@@ -83,11 +83,42 @@ RUNTIME_PKGS = [
     "transformers", "safetensors", "silero-vad",
 ]
 # torch 通道：先 GPU（cu126 对 525+ 驱动兼容面最广），失败退 CPU
-TORCH_CHANNELS = [
-    ("cu126 官方", "https://download.pytorch.org/whl/cu126"),
-    ("cu126 上海交大", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/"),
-]
 TORCH_CPU = "https://download.pytorch.org/whl/cpu"
+
+
+def gpu_compute_cap():
+    """读显卡计算能力（nvidia-smi 支持 compute_cap 字段时才拿得到）。"""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap",
+                            "--format=csv,noheader"],
+                           capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    lines = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+    try:
+        return float(lines[0].strip())
+    except (IndexError, ValueError):
+        return None
+
+
+def torch_channels():
+    """按显卡架构选 torch 通道。
+
+    ★ Blackwell（RTX 50 系，CC 12.0 / sm_120）必须用 cu13x：cu126 包里没有
+      sm_120 内核，`import torch` 照样成功、`torch.cuda.is_available()` 也返回 True，
+      但一做运算就抛 "no kernel image is available" —— 表现为"装了 GPU 版却用不了 GPU"。
+      所以这里按 CC 排序，下面还要用真实 kernel 验证。
+    """
+    cc = gpu_compute_cap()
+    chans = []
+    if cc is not None and cc >= 12.0:
+        chans.append(("cu130 官方（Blackwell/sm_120）",
+                      "https://download.pytorch.org/whl/cu130"))
+    chans.append(("cu126 官方", "https://download.pytorch.org/whl/cu126"))
+    chans.append(("cu126 上海交大", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/"))
+    return chans
 
 RESOLVE_UTIL = os.path.join(
     os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
@@ -200,11 +231,28 @@ def verify_model(dst):
     return ""
 
 
+def resolve_dirs(base):
+    """程序目录：默认 <base>\\core 与 <base>\\scripts；
+    若 c / s 已经是指向别处的 junction（开发布局常见，如 01_核心 / 02_脚本），
+    就以 junction 的真实目标为准 —— 否则新铺的代码永远不是被运行的那份。"""
+    core = os.path.join(base, "core")
+    scr = os.path.join(base, "scripts")
+    for link, name in ((os.path.join(base, "c"), "core"),
+                       (os.path.join(base, "s"), "scripts")):
+        if is_junction(link):
+            real = os.path.realpath(link)
+            if os.path.isdir(real):
+                if name == "core":
+                    core = real
+                else:
+                    scr = real
+    return core, scr
+
+
 def deploy(base):
     """铺程序文件。payload 存在就用 payload，否则从项目目录拷。"""
     src = PAYLOAD if os.path.isdir(PAYLOAD) else ROOT
-    core_dst = os.path.join(base, "core")
-    scr_dst = os.path.join(base, "scripts")
+    core_dst, scr_dst = resolve_dirs(base)
     for d in (core_dst, scr_dst, os.path.join(base, "state"),
               os.path.join(base, "logs"), os.path.join(base, "output")):
         os.makedirs(d, exist_ok=True)
@@ -397,18 +445,28 @@ def deploy_runtime(runtime, with_torch=True):
         log("      跳过 torch（--skip-torch）")
         return ""
 
-    log("      安装 torch（%s）…" % ("检测到 NVIDIA 显卡，走 GPU 通道"
-                                  if has_nvidia() else "未检测到 NVIDIA 显卡，装 CPU 版"))
+    cc = gpu_compute_cap()
+    log("      安装 torch（%s）…" % (
+        "检测到 NVIDIA 显卡%s，走 GPU 通道" % ("，计算能力 CC %.1f" % cc if cc else "")
+        if has_nvidia() else "未检测到 NVIDIA 显卡，装 CPU 版"))
+    # 真实 kernel 验证：只 import 通过不算数（cu126 在 Blackwell 上就是"假成功"）
+    GPU_PROBE = ("import torch;x=torch.randn(4,device='cuda');"
+                 "print('gpu-kernel-ok',float(x.sum()))")
     torch_ok = False
     if has_nvidia():
-        for label, idx in TORCH_CHANNELS:
+        for label, idx in torch_channels():
             log("      [%s]" % label)
             rc = _run([py, "-m", "pip", "install", "--no-warn-script-location",
                        "--index-url", idx, "torch"], timeout=5400)
-            if rc == 0 and _probe(py, "import torch")[0]:
+            if rc != 0 or not _probe(py, "import torch")[0]:
+                log("      !! 该通道失败，试下一个")
+                continue
+            ok_run, out = _probe(py, GPU_PROBE, timeout=300)
+            if ok_run:
                 torch_ok = True
                 break
-            log("      !! 该通道失败，试下一个")
+            log("      !! 能导入但 GPU 运算不可用（%s），换下一个通道"
+                % (out or "no kernel image")[:80])
     if not torch_ok:
         rc = _run([py, "-m", "pip", "install", "--no-warn-script-location",
                    "--index-url", TORCH_CPU, "torch"], timeout=5400)
@@ -433,8 +491,8 @@ def deploy_runtime(runtime, with_torch=True):
     return ""
 
 
-def write_paths(base, models, runtime):
-    p = os.path.join(base, "core", "paths.json")
+def write_paths(base, models, runtime, core_dir=None):
+    p = os.path.join(core_dir or os.path.join(base, "core"), "paths.json")
     data = {
         "root": base,
         "models": models,
@@ -505,7 +563,7 @@ def do_uninstall(a, cleanup_only=False):
     models = a.models_dir
     if not models:
         try:
-            with open(os.path.join(base, "core", "paths.json"),
+            with open(os.path.join(resolve_dirs(base)[0], "paths.json"),
                       encoding="utf-8") as f:
                 models = json.load(f).get("models") or ""
         except (OSError, ValueError):
@@ -651,11 +709,12 @@ def main():
 
     runtime = a.runtime or os.environ.get("VOICESWAP_RUNTIME") or os.path.join(base, "runtime")
     log("\n[2/6] 写 paths.json…")
-    log("      %s" % write_paths(base, models, runtime))
+    core_dir, scr_dir = resolve_dirs(base)
+    log("      %s" % write_paths(base, models, runtime, core_dir))
 
     log("\n[3/6] 建 ASCII 短路径（c / s）…")
-    ensure_junction(os.path.join(base, "c"), os.path.join(base, "core"))
-    ensure_junction(os.path.join(base, "s"), os.path.join(base, "scripts"))
+    ensure_junction(os.path.join(base, "c"), core_dir)
+    ensure_junction(os.path.join(base, "s"), scr_dir)
 
     log("\n[4/6] Python 运行时…")
     if a.skip_runtime:
