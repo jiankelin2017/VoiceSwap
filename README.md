@@ -57,7 +57,7 @@ AI 校正和字幕往返都碰不到时间码：重建时时间码行逐字节�
 - 从源码安装：在仓库根目录运行 `installer\install.bat`，或打包后安装：`cd installer && build.bat` 生成免安装 zip / Inno Setup exe。
 - 安装器自动部署 Python 3.12.9 + torch（按显卡算力选 cu130 / cu126，失败回落 CPU），下载模型（ModelScope → hf-mirror → HuggingFace，支持断点续传），并安装开机自启和 Resolve 菜单面板。默认安装目录 `D:\VoiceSwap`，路径需为纯 ASCII。
 - 卸载：设置 → 应用 → VoiceSwap → 卸载；模型默认保留，方便重装。
-- 本仓库重建后 GitHub Release 为空，暂无预编译安装包；旧文件与校验和不再适用。
+- 安装包下载：<https://github.com/jiankelin2017/VoiceSwap/releases>。每个版本提供 Inno Setup exe 和免安装 zip 两个资产，装出来的结果相同。
 
 ## 已知限制
 
