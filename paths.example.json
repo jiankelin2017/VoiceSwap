@@ -1,0 +1,7 @@
+{
+ "_说明": "安装器会生成 core\\paths.json；想手动指定就复制本文件为 core\\paths.json 再改。",
+ "root": "D:\\VoiceSwap",
+ "models": "D:\\VoiceSwap\\models",
+ "runtime": "D:\\VoiceSwap\\runtime",
+ "output": "D:\\VoiceSwap\\output"
+}

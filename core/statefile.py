@@ -1,0 +1,123 @@
+# -*- coding: utf-8 -*-
+"""状态文件：守护进程靠它记住"这份转录是我们写的"。
+
+为什么单独成一个模块
+--------------------
+导回字幕（srt_roundtrip）写完 Resolve 之后，必须把**回读到的**新指纹写进
+同一个状态文件。否则守护下一轮（10 秒内）会拿旧指纹比对，判定"转录不是
+我们的"，把你刚改好的文字整份重写成原始 ASR 结果 —— 改完看着对，回头又
+变回错字。两边共用这一份实现，就不会各算各的指纹。
+
+状态文件内容（state/<sha1(路径)前16位>.json）：
+    path      素材绝对路径
+    mtime     素材修改时间（秒）
+    size      素材大小
+    fp        转录内容指纹（所有 word 文字拼起来取 sha1 前 16 位）
+    segments  段数
+    sig       识别风格 + 纠正词典签名（任一改动就重做）
+    struct    结构指纹（段数 + 每段起止 + speaker，不含文字）
+    job_seq   官方转录任务序号（对不上就重新读一遍转录确认）
+    t         写入时刻
+"""
+import hashlib
+import io
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+STATE_DIR = os.path.join(ROOT, "state")
+CFG_PATH = os.path.join(ROOT, "config.json")
+
+try:
+    import textfix
+except ImportError:            # 极端情况（被单独拷走）：词典签名退化为 d0
+    textfix = None
+
+
+def load_cfg(path=None):
+    try:
+        with io.open(path or CFG_PATH, "r", encoding="utf-8-sig") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def base_sig(cfg):
+    """识别风格指纹：改了字符数 / 去标点，已经转好的也要重做。"""
+    return "c%s-p%d-l" % (int(cfg.get("chars") or 12),
+                          1 if cfg.get("strip_punct") else 0)
+
+
+def dict_sig():
+    return textfix.sig() if textfix else "d0"
+
+
+def sig(cfg):
+    """状态指纹 = 识别风格 + 纠正词典。词典一改，已有素材按新词典重写一遍。"""
+    return "%s|%s" % (base_sig(cfg), dict_sig())
+
+
+def fp(tr):
+    """转录内容指纹：所有 word 文本拼起来取 sha1，再带段数。"""
+    segs = (tr or {}).get("segments") or []
+    text = "".join(w.get("text", "") for s in segs for w in (s.get("words") or []))
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16], len(segs)
+
+
+def struct(tr):
+    """结构指纹：段数 + 每段起止 + speaker，**不含文字、也不含词级时间**。
+
+    用途是区分两件外观相似的事：
+      - 官方重新转录了 → 段边界一定变 → 结构指纹变 → 该重做；
+      - 有人只把文字改了（Resolve 面板里改字、别的脚本写文字）→ 结构指纹不变
+        → 这是他想要的结果，不能拿原始 ASR 盖回去。
+    故意不含词级时间：Resolve 在文字长度变化时会自己重算词时间，
+    把它算进来会让"改了一个字"看起来像"重新转录"。
+    """
+    segs = (tr or {}).get("segments") or []
+    parts = ["%s~%s~%s" % (s.get("start") or "", s.get("end") or "",
+                           s.get("speaker") or "") for s in segs]
+    raw = "%d#%s" % (len(segs), ";".join(parts))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def state_path(media_path):
+    h = hashlib.sha1(os.path.abspath(media_path).encode("utf-8", "replace")).hexdigest()[:16]
+    return os.path.join(STATE_DIR, h + ".json")
+
+
+def load(media_path):
+    try:
+        with io.open(state_path(media_path), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save(media_path, fp_value, segs, sig_value="", job_seq=None, struct_value=""):
+    """写状态。job_seq=None 时沿用旧状态里的序号（导回字幕走这条）。
+
+    struct_value 给空就沿用旧值 —— 老调用点（只关心文字指纹）不会把结构指纹抹掉。
+    """
+    try:
+        st = os.stat(media_path)
+    except OSError:
+        return False
+    old = load(media_path) or {}
+    if job_seq is None:
+        job_seq = old.get("job_seq")
+    if not struct_value:
+        struct_value = old.get("struct") or ""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with io.open(state_path(media_path), "w", encoding="utf-8") as f:
+            json.dump({"path": os.path.abspath(media_path),
+                       "mtime": int(st.st_mtime), "size": st.st_size,
+                       "fp": fp_value, "segments": segs, "sig": sig_value,
+                       "struct": struct_value, "job_seq": job_seq,
+                       "t": int(__import__("time").time())}, f, ensure_ascii=False)
+        return True
+    except OSError:
+        return False

@@ -1,0 +1,149 @@
+# -*- coding: utf-8 -*-
+"""把一份 SRT（时间线时间）落到 Resolve 的字幕轨上。
+
+为什么要自己落
+--------------
+Resolve 的「从转录生成字幕」在中文上按 **UTF-8 字节**数算"每行字符最大值"
+（中文 1 字 = 3 字节，所以设 8 只出 2 个字，设 24 才出 8 个字），混了英文数字
+还会更乱。落轨这个动作本身用官方通道（导 SRT → AppendToTimeline），只是
+**切行规则由我们自己算**，按字符数，8 就是 8。
+
+轨道约定
+--------
+用一条名为 `VoiceSwap` 的专用字幕轨：
+    · 没有就新建一条；
+    · 有就清空它自己的条目再落（可反复执行）；
+    · 不碰你手工建的字幕轨，落完把它们的启用状态还原。
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+TRACK_NAME = "VoiceSwap"
+
+
+def _sub_tracks(tl):
+    try:
+        return tl.GetTrackCount("subtitle") or 0
+    except Exception:
+        return 0
+
+
+def _ensure_track(tl, log=print):
+    """返回 (轨号, 是否新建)。优先复用名为 VoiceSwap 的轨。"""
+    n = _sub_tracks(tl)
+    for i in range(1, n + 1):
+        try:
+            if (tl.GetTrackName("subtitle", i) or "") == TRACK_NAME:
+                return i, False
+        except Exception:
+            continue
+    try:
+        tl.AddTrack("subtitle")
+    except Exception as e:
+        log("[land] 新建字幕轨失败：%s" % e)
+        return 0, False
+    n2 = _sub_tracks(tl)
+    if n2 <= n:
+        return 0, False
+    try:
+        tl.SetTrackName("subtitle", n2, TRACK_NAME)
+    except Exception:
+        pass
+    return n2, True
+
+
+def land(mp, tl, srt_path, first_frame=0, log=print):
+    """把 SRT 落到 VoiceSwap 轨。返回 dict：ok/placed/track/total/err。
+
+    ★ 落点校正：Resolve 的 AppendToTimeline 对字幕有时会**追加到时间线末尾**
+      （而不是按 SRT 时间码从 0 铺开）。所以落完检查首条位置，偏了就用
+      MoveItems 把整条轨平移回 `first_frame`。
+    """
+    out = {"ok": False, "placed": 0, "track": 0, "total": 0, "err": ""}
+    if not os.path.exists(srt_path):
+        out["err"] = "找不到 SRT：%s" % srt_path
+        return out
+
+    target, created = _ensure_track(tl, log)
+    if not target:
+        out["err"] = "字幕轨创建失败"
+        return out
+    out["track"] = target
+    log("[land] 目标字幕轨 S%d（%s）" % (target, "新建" if created else "复用"))
+
+    # 快照所有字幕轨的启用态
+    n = _sub_tracks(tl)
+    before = {}
+    for i in range(1, n + 1):
+        try:
+            before[i] = bool(tl.GetIsTrackEnabled("subtitle", i))
+        except Exception:
+            before[i] = True
+
+    try:
+        # 只启用目标轨：AppendToTimeline 才会落进它
+        for i in range(1, n + 1):
+            try:
+                tl.SetTrackEnable("subtitle", i, i == target)
+            except Exception:
+                pass
+
+        old = tl.GetItemListInTrack("subtitle", target) or []
+        if old:
+            try:
+                tl.DeleteClips(old, False)
+            except Exception as e:
+                log("[land] 清旧字幕失败：%s" % e)
+
+        # 播放头钉在时间线起点：Resolve 按 SRT 内部时间码铺开，
+        # 但它【只认播放头】、不认 recordFrame —— 播放头不在起点就会整体后移
+        import time as _t
+        try:
+            start_tc = tl.GetStartTimecode()
+            tl.SetCurrentTimecode(start_tc)
+            _t.sleep(0.15)
+            now_tc = tl.GetCurrentTimecode()
+            log("[land] 播放头：%s（起点 %s）" % (now_tc, start_tc))
+        except Exception as e:
+            log("[land] 播放头定位失败：%s" % e)
+
+        got = mp.ImportMedia([srt_path]) or []
+        if not got:
+            out["err"] = "SRT 导入媒体池失败"
+            return out
+        added = mp.AppendToTimeline([{"mediaPoolItem": got[0]}]) or []
+        out["placed"] = len(added)
+        out["total"] = len(tl.GetItemListInTrack("subtitle", target) or [])
+        out["ok"] = out["total"] > 0
+        if not out["ok"]:
+            out["err"] = "字幕条数为 0"
+
+        # 落点校正：首条不在 first_frame 就整体平移
+        items = tl.GetItemListInTrack("subtitle", target) or []
+        if items:
+            first = int(round(float(items[0].GetStart())))
+            if abs(first - first_frame) > 2:
+                try:
+                    moved = tl.MoveItems(items, {"startFrame": first_frame})
+                    log("[land] 落点偏移 %d 帧，整体平移到 %d：%s"
+                        % (first, first_frame, moved))
+                except Exception as e:
+                    log("[land] 平移失败（字幕会整体偏移 %d 帧）：%s" % (first, e))
+                items = tl.GetItemListInTrack("subtitle", target) or []
+                if items:
+                    out["shifted_to"] = int(round(float(items[0].GetStart())))
+                out["total"] = len(items)
+    finally:
+        # 还原其它轨的启用状态（目标轨保持启用）
+        for i, v in before.items():
+            if i == target:
+                continue
+            try:
+                tl.SetTrackEnable("subtitle", i, v)
+            except Exception:
+                pass
+    return out
