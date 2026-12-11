@@ -166,8 +166,11 @@ def cmd_dictgroups():
         picked = [] if arg.lower() in ("all", "全部", "*") else \
             [g.strip() for g in arg.replace("，", ",").split(",") if g.strip()]
         cfg["dict_groups"] = picked
-        with io.open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+        # 原子写：先写临时文件再 replace，避免写到一半崩掉留下坏 config.json
+        tmp = cfg_path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, cfg_path)
         print("已设为：%s" % ("全部启用" if not picked else "默认 + " + "、".join(picked)))
 
     cur = cfg.get("dict_groups") or []

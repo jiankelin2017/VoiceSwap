@@ -72,6 +72,10 @@ def norm_groups(groups):
         return None
     if isinstance(groups, str):
         groups = [groups]
+    if not isinstance(groups, (list, tuple, set, frozenset)):
+        # 配置被手改坏（数字/对象/字典）：当作「没选」，不要抛异常。
+        # 这里抛 TypeError 会让 statefile.sig → daemon 主循环直接崩。
+        return None
     picked = []
     for g in groups or []:
         g = str(g).strip()
@@ -125,6 +129,10 @@ class Rules:
         self.path = path
         self.pairs = pairs
         self.problems = problems
+        # ★ 早退路径（文件不存在 / 读失败）不经过 parse()，这两个属性必须在这里
+        #   就有默认值，否则调用方访问 .groups/.enabled 会 AttributeError。
+        self.groups = [DEFAULT_GROUP]
+        self.enabled = None
         self._map, self._pat = {}, None
         if pairs:
             # 长的优先：否则「某药」会先把「某药材」吃掉一半

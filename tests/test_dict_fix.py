@@ -141,6 +141,28 @@ def main():
        "状态指纹带上了分组选择")
     ok(len(textfix.load(gp, [])) == 3, "空列表 = 全部启用（向后兼容）")
 
+    print("⑦ 脏配置 / 缺文件不能让守护崩（审查回归）")
+    # 文件不存在：早退路径也要有 groups / enabled，否则 vsctl / CLI 会 AttributeError
+    missing = textfix.load(os.path.join(d, "nope.txt"))
+    ok(not missing, "缺文件时是空词典")
+    ok(missing.groups == ["默认"], "缺文件时 groups 有默认值：%r" % (missing.groups,))
+    ok(missing.enabled is None, "缺文件时 enabled 为 None")
+    # 配置被手改坏：不能抛 TypeError（否则 statefile.sig → 守护主循环崩）
+    bad_ok = True
+    for bad in (123, {"a": 1}, object(), [None]):
+        try:
+            textfix.norm_groups(bad)
+        except Exception as e:
+            bad_ok = False
+            print("      %r 抛了 %s" % (bad, type(e).__name__))
+    ok(bad_ok, "norm_groups 容忍脏配置（数字/字典/对象/含 None 的列表）")
+    ok(textfix.sig(gp, 123) != "", "sig 遇到脏配置也不抛")
+    try:
+        statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": 123})
+        ok(True, "状态指纹遇到脏 dict_groups 不抛")
+    except Exception as e:
+        ok(False, "状态指纹遇到脏 dict_groups 抛了：%s: %s" % (type(e).__name__, e))
+
     print()
     if FAIL:
         print("失败 %d 项：" % len(FAIL))

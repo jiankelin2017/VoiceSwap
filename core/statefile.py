@@ -52,7 +52,7 @@ def base_sig(cfg):
 
 def dict_sig(cfg=None):
     """词典签名。带上启用分组：切领域也要让已有素材按新设置重写。"""
-    groups = (cfg or {}).get("dict_groups")
+    groups = (cfg if isinstance(cfg, dict) else {}).get("dict_groups")
     return textfix.sig(groups=groups) if textfix else "d0"
 
 
