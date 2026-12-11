@@ -20,8 +20,8 @@ VoiceSwap **不替换引擎**（Resolve 的 ASR 编译在程序里，没有模�
 
 ## 现版本怎么分工
 
-- **识别**：本地 Qwen3-ASR-**1.7B**（默认）+ 强制对齐模型，显存约 5 GB，空闲后自动释放。
-  0.6B 已停用；要退回见下文「换模型」。
+- **识别**：本地 Qwen3-ASR-**1.7B**（默认，也是目前唯一安装的模型）+ 强制对齐模型，
+  显存约 5 GB，空闲后自动释放。0.6B 权重已删除；要换模型见下文。
 - **写入**：Resolve 官方脚本 API，不注入进程、不改工程数据库。
 - **结构归官方，文字归我们**：段边界、说话人标签、逐词时间沿用官方结果；我们只替换文字，所以词级高亮和说话人标签都是真的。代价是官方错字会先闪现一会儿，直到替换完成。
 
@@ -97,12 +97,15 @@ vsctl.cmd dictgroups all          全部启用
 默认模型是 **Qwen3-ASR-1.7B-hf**（`core/asr_engine.py` 的 `DEFAULT_ASR`），
 `config.json` 的 `model` 留空即用它。
 
-要换（或退回 0.6B）：把 `model` 指到模型目录即可（`check_asr_dir` 只要求目录里有 `config.json`）。
+要换模型：把 `model` 指到模型目录即可（`check_asr_dir` 只要求目录里有 `config.json`）。
 
 ```json
-"model": "D:\\VoiceSwap\\models\\Qwen3-ASR-0.6B-hf"   // 退回 0.6B 时这么写
-"model": ""                                            // 默认 1.7B
+"model": ""                                              // 默认 1.7B
+"model": "D:\\VoiceSwap\\models\\Qwen3-ASR-0.6B-hf"      // 指到别的目录
 ```
+
+> 0.6B 权重已经从本机删除（1.5 GB）。要重新启用，先从 ModelScope/HuggingFace 下载
+> `Qwen/Qwen3-ASR-0.6B-hf` 到 `models\` 下，再按上面写 `model`。
 
 - 模型格式必须是 **`-hf` 仓库**（transformers 原生），**不是**原始仓库 —— 后者是
   `qwen-asr` 包的格式，两者配置结构不同。
