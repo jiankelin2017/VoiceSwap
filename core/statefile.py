@@ -50,13 +50,15 @@ def base_sig(cfg):
                           1 if cfg.get("strip_punct") else 0)
 
 
-def dict_sig():
-    return textfix.sig() if textfix else "d0"
+def dict_sig(cfg=None):
+    """词典签名。带上启用分组：切领域也要让已有素材按新设置重写。"""
+    groups = (cfg or {}).get("dict_groups")
+    return textfix.sig(groups=groups) if textfix else "d0"
 
 
 def sig(cfg):
-    """状态指纹 = 识别风格 + 纠正词典。词典一改，已有素材按新词典重写一遍。"""
-    return "%s|%s" % (base_sig(cfg), dict_sig())
+    """状态指纹 = 识别风格 + 纠正词典（含分组选择）。"""
+    return "%s|%s" % (base_sig(cfg), dict_sig(cfg))
 
 
 def fp(tr):

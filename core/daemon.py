@@ -839,7 +839,7 @@ def _fix_dict(blocks, cfg):
     if not cfg.get("dict_fix", True):
         return blocks
     try:
-        rules = textfix.load()
+        rules = textfix.load(groups=cfg.get("dict_groups"))
     except Exception as e:
         log("  纠正词典读入失败（本轮不修正）：%s: %s" % (type(e).__name__, e))
         return blocks
@@ -847,6 +847,9 @@ def _fix_dict(blocks, cfg):
         for p in rules.problems[:3]:
             log("  纠正词典：%s" % p)
         return blocks
+    if rules.enabled is not None:
+        log("  纠正词典启用分组：%s（共 %d 条有效规则）"
+            % ("、".join(sorted(rules.enabled)), len(rules)))
     for p in rules.problems[:3]:
         log("  纠正词典：%s" % p)
     new, tally = textfix.apply_blocks(blocks, rules)

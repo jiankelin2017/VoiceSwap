@@ -22,5 +22,6 @@
  "notify_quiet": true,
  "notify_dedup_sec": 600,
  "dict_fix": true,
+ "dict_groups": [],
  "ai_fix": false
 }

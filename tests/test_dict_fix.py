@@ -118,6 +118,29 @@ def main():
     same, t2 = textfix.apply_blocks(blocks, textfix.load(empty))
     ok(same is blocks and not t2, "原样返回同一个列表")
 
+    print("⑥ 分组：默认组始终生效，领域组按 dict_groups 开关")
+    gp = os.path.join(d, "grouped.txt")
+    io.open(gp, "w", encoding="utf-8").write(
+        "通用错误 = 通用正确\n"
+        "[医药]\n"
+        "生麦盐 = 参麦饮\n"
+        "[政务]\n"
+        "政府专办 = 政府专卖\n")
+    allr = textfix.load(gp)
+    ok(len(allr) == 3, "不选分组时三条都生效（实际 %d）" % len(allr))
+    ok("医药" in allr.groups and "政务" in allr.groups,
+       "分组被识别出来：%s" % allr.groups)
+    med = textfix.load(gp, ["医药"])
+    ok(len(med) == 2, "选医药时 默认+医药 两条（实际 %d）" % len(med))
+    ok(med.apply("通用错误 生麦盐 政府专办")[0] == "通用正确 参麦饮 政府专办",
+       "默认组仍然生效、未选分组不生效")
+    ok(textfix.sig(gp) != textfix.sig(gp, ["医药"]),
+       "切换分组会让词典签名变化（触发重做）")
+    ok(statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": ["医药"]})
+       != statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": []}),
+       "状态指纹带上了分组选择")
+    ok(len(textfix.load(gp, [])) == 3, "空列表 = 全部启用（向后兼容）")
+
     print()
     if FAIL:
         print("失败 %d 项：" % len(FAIL))
