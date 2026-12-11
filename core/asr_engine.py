@@ -1,7 +1,7 @@
 """
 Qwen3-ASR 字幕生成工具（独立版）
 =================================
-基于 Qwen3-ASR-0.6B + Qwen3-ForcedAligner-0.6B 的本地字幕生成工具。
+基于 Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B 的本地字幕生成工具。
 
 特点：
 - 不依赖 DaVinci Resolve，任何软件都能用
@@ -128,7 +128,7 @@ def _find_model(name):
     return _MODEL_DIRS[0] / name
 
 
-DEFAULT_ASR = "Qwen3-ASR-0.6B-hf"
+DEFAULT_ASR = "Qwen3-ASR-1.7B-hf"
 DEFAULT_ALIGNER = "Qwen3-ForcedAligner-0.6B-hf"
 
 

@@ -115,7 +115,7 @@ class LocalQwenBackend(Backend):
     def unload(self, log=print):
         """空闲卸载：把 Engine 连同模型引用一起丢掉，下次用时重新加载。
 
-        实测 0.6B + 对齐器常驻约 3.6 GB 显存；不释放的话，用户跑完本地识别
+        实测 1.7B + 对齐器常驻约 5 GB 显存；不释放的话，用户跑完本地识别
         再去点官方转录，8 GB 卡就只剩几百 MB 余量了。
         """
         eng, self._engine = self._engine, None

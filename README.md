@@ -20,8 +20,8 @@ VoiceSwap **不替换引擎**（Resolve 的 ASR 编译在程序里，没有模�
 
 ## 现版本怎么分工
 
-- **识别**：本地 Qwen3-ASR（默认 0.6B，可换 1.7B）+ 强制对齐模型，显存约 3.2 GB（0.6B）/
-  5 GB（1.7B），空闲后自动释放。换模型见下文。
+- **识别**：本地 Qwen3-ASR-**1.7B**（默认）+ 强制对齐模型，显存约 5 GB，空闲后自动释放。
+  0.6B 已停用；要退回见下文「换模型」。
 - **写入**：Resolve 官方脚本 API，不注入进程、不改工程数据库。
 - **结构归官方，文字归我们**：段边界、说话人标签、逐词时间沿用官方结果；我们只替换文字，所以词级高亮和说话人标签都是真的。代价是官方错字会先闪现一会儿，直到替换完成。
 
@@ -86,25 +86,26 @@ vsctl.cmd dictgroups all          全部启用
 ## 安装与环境
 
 - Windows 10/11；DaVinci Resolve **Studio 21.1.2 以上**（写入转录需要 Studio）；NVIDIA 显卡，
-  显存 ≥ 4 GB（用 1.7B 建议 ≥ 6 GB）；磁盘约 6 GB（仅 0.6B）或 10 GB（含 1.7B）——
-  运行时 2–3 GB + 模型 3.2 / 7.1 GB。
+  显存 ≥ 6 GB（1.7B 默认；退回 0.6B 时 4 GB 够）；磁盘约 10 GB —— 运行时 2–3 GB + 模型 7.1 GB。
 - 从源码安装：在仓库根目录运行 `installer\install.bat`，或打包后安装：`cd installer && build.bat` 生成免安装 zip / Inno Setup exe。
 - 安装器自动部署 Python 3.12.9 + torch（按显卡算力选 cu130 / cu126，失败回落 CPU），下载模型（ModelScope → hf-mirror → HuggingFace，支持断点续传），并安装开机自启和 Resolve 菜单面板。默认安装目录 `D:\VoiceSwap`，路径需为纯 ASCII。
 - 卸载：设置 → 应用 → VoiceSwap → 卸载；模型默认保留，方便重装。
 - 安装包下载：<https://github.com/jiankelin2017/VoiceSwap/releases>。每个版本提供 Inno Setup exe 和免安装 zip 两个资产，装出来的结果相同。
 
-## 换模型（0.6B → 1.7B）
+## 换模型（默认 1.7B）
 
-识别模型可以换，不用改代码：把 `config.json` 的 `model` 指到模型目录即可（`check_asr_dir`
-只要求目录里有 `config.json`）。
+默认模型是 **Qwen3-ASR-1.7B-hf**（`core/asr_engine.py` 的 `DEFAULT_ASR`），
+`config.json` 的 `model` 留空即用它。
+
+要换（或退回 0.6B）：把 `model` 指到模型目录即可（`check_asr_dir` 只要求目录里有 `config.json`）。
 
 ```json
-"model": "D:\\VoiceSwap\\models\\Qwen3-ASR-1.7B-hf"
+"model": "D:\\VoiceSwap\\models\\Qwen3-ASR-0.6B-hf"   // 退回 0.6B 时这么写
+"model": ""                                            // 默认 1.7B
 ```
 
-- 模型格式必须是 **`-hf` 仓库**（transformers 原生，`Qwen3-ASR-1.7B-hf`），
-  **不是**原始仓库（`Qwen3-ASR-1.7B`）—— 后者是 `qwen-asr` 包的格式，两者配置结构不同。
-- 留空则用默认 0.6B。
+- 模型格式必须是 **`-hf` 仓库**（transformers 原生），**不是**原始仓库 —— 后者是
+  `qwen-asr` 包的格式，两者配置结构不同。
 - 换完重启守护：`vsctl.cmd restart`，日志里应出现 `识别模型: Qwen3-ASR-1.7B-hf`。
   若路径无效会回退默认并在日志说明原因（不再静默）。
 

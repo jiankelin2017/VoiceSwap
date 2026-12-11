@@ -14,7 +14,7 @@
     1. 把程序文件铺到安装目录（core / scripts / VoiceSwap.lua / run.cmd）
     2. 写 paths.json（模型、运行时、输出目录）
     3. 部署 Python 运行时（3.12.9 embeddable + pip + torch + 推理依赖）
-    4. 下载两个模型（Qwen3-ASR-0.6B-hf + Qwen3-ForcedAligner-0.6B-hf）
+    4. 下载两个模型（Qwen3-ASR-1.7B-hf + Qwen3-ForcedAligner-0.6B-hf）
     5. 装 Resolve 菜单面板 + 开机自启（菜单默认装，`--no-menu` 跳过）
     6. 汇总结果
 
@@ -50,7 +50,7 @@ PAYLOAD = os.path.join(HERE, "payload")
 # 名字刻意避开 D:\VoiceSwap，免得和真实目录撞车。
 ASCII_LINK = "D:" + chr(92) + "VoiceSwapLink"
 
-ASR_REPO = "Qwen/Qwen3-ASR-0.6B-hf"
+ASR_REPO = "Qwen/Qwen3-ASR-1.7B-hf"
 ALIGNER_REPO = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 SMALL_FILES = [
     "config.json", "generation_config.json", "tokenizer.json",
