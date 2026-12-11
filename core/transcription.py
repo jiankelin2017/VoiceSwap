@@ -178,11 +178,105 @@ def tc_to_frame(tc, fps):
     return ((h * 60 + m) * 60 + s) * max(1, int(round(fps))) + f
 
 
-_JIEBA = {"mod": None, "tried": False}
+_JIEBA = {"mod": None, "tried": False, "udict": None}
+_UDICT = {"key": None, "words": []}     # 用户词典缓存：(mtime, size) -> 词列表
+
+
+def _udict_path():
+    """用户词典路径：core\\userdict.txt（jieba 用户词典格式）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "userdict.txt")
+
+
+def _userdict_words(path=None):
+    """读用户词典，返回词列表（长的优先）。
+
+    ★ 为什么退路也要用它：jieba 默认不认识专有名词（"金铲铲" 会被切成
+      "金铲"+"铲"），用户在词典里补上就是希望它**整体**算一个词。
+      jieba 缺席时如果退成单字，词典就白写了 —— 切碎了照样搜不到。
+    """
+    p = path or _udict_path()
+    try:
+        st = os.stat(p)
+        key = (int(st.st_mtime), st.st_size)
+    except OSError:
+        return []
+    if _UDICT["key"] == key:
+        return _UDICT["words"]
+    words = []
+    try:
+        with io.open(p, "r", encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                # jieba 用户词典格式：词 [词频] [词性]；只取第一个字段
+                w = s.split()[0].strip()
+                if w:
+                    words.append(w)
+    except (OSError, UnicodeDecodeError):
+        words = []
+    words.sort(key=len, reverse=True)      # 长的优先，免得短词先吃掉长词
+    _UDICT["key"] = key
+    _UDICT["words"] = words
+    return words
+
+
+def _cut_cjk_fallback(s, words):
+    """没有 jieba 时的退路：按用户词典最长匹配切，其余按单字。
+
+    ★ 切分前后拼回来必须完全相等：少字、多字都会让转录对不上原音。
+    """
+    if not words:
+        return list(s)
+    by_first = {}
+    for w in words:
+        by_first.setdefault(w[0], []).append(w)
+    out, i, n = [], 0, len(s)
+    while i < n:
+        hit = None
+        for w in by_first.get(s[i], ()):
+            if s.startswith(w, i):
+                hit = w
+                break
+        if hit:
+            out.append(hit)
+            i += len(hit)
+        else:
+            out.append(s[i])
+            i += 1
+    return out
+
+
+def _reload_userdict(mod):
+    """用户词典改了要能生效。
+
+    ★ jieba 启动时 load 一次就不再管了：用户事后往词典里加的专有名词
+      （游戏名、人名、产品名）会被永远切碎，搜索搜不到。
+      词典文件变了就重新 load —— load 是"加词"，用户删掉的词不会消失
+      （jieba 不支持删词），可以接受。
+    """
+    p = _udict_path()
+    try:
+        st = os.stat(p)
+        key = (int(st.st_mtime), st.st_size)
+    except OSError:
+        return
+    if _JIEBA.get("udict") == key:
+        return
+    try:
+        mod.load_userdict(p)
+    except Exception:
+        return
+    _JIEBA["udict"] = key
 
 
 def _cut_cjk(s):
-    """把一段连续中文切成词。没装 jieba 时退回单字（功能不受影响，只是搜索要加空格）。"""
+    """把一段连续中文切成词。
+
+    首选 jieba（真词切分）；jieba 缺席时退到"用户词典最长匹配"：
+    词典里的专有名词整体保留，其余按单字 —— 搜索不如 jieba 准，
+    但至少不会把用户明确登记过的词切碎。
+    """
     if not _JIEBA["tried"]:
         _JIEBA["tried"] = True
         try:
@@ -190,22 +284,14 @@ def _cut_cjk(s):
 
             import jieba
             jieba.setLogLevel(logging.WARNING)   # 别在 pythonw 里吐 "Building prefix dict"
-            # 用户词典：专有名词（游戏名、人名、产品名）jieba 默认不认识，
-            # 会被切碎（"金铲铲" → "金铲"+"铲"），搜索就搜不到。一行一个词。
-            ud = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "userdict.txt")
-            if os.path.isfile(ud):
-                try:
-                    jieba.load_userdict(ud)
-                except Exception:
-                    pass
             jieba.initialize()                   # 首次加载词典约 0.5~1 秒，预热掉
             _JIEBA["mod"] = jieba
         except Exception:
             _JIEBA["mod"] = None
     mod = _JIEBA["mod"]
     if mod is None:
-        return list(s)
+        return _cut_cjk_fallback(s, _userdict_words())
+    _reload_userdict(mod)
     return [w for w in mod.cut(s) if w.strip()]
 
 
@@ -381,6 +467,57 @@ def validate(doc, fps):
     return issues
 
 
+# ── 结构衰减度量（#6）────────────────────────────────────────────────
+def measure_struct(doc, back, fps):
+    """写入 vs 回读的结构衰减。
+
+    官方会重排（实测 244 段→37 段、364 段→39 段），所以"借来的结构"到底
+    还剩多少必须量出来。按【时间重叠】匹配，不按段序号 —— 段数已经变了。
+
+    返回：w_segs/r_segs（段数）、w_words/r_words（词数）、
+          spk_alive（回读段里 speaker 能唯一对上写入段的个数）、
+          spk_clash（回读段跨了多个不同 speaker 的个数 —— 合并把两个人拼一起了）。
+    算不出来给 -1，绝不抛异常。
+    """
+    ws = (doc or {}).get("segments") or []
+    rs = (back or {}).get("segments") or []
+    if not ws or not rs:
+        return {"w_segs": len(ws), "r_segs": len(rs), "w_words": -1,
+                "r_words": -1, "spk_alive": -1, "spk_clash": -1}
+
+    def _span(s):
+        try:
+            return (tc_to_frame(s["start"], fps), tc_to_frame(s["end"], fps))
+        except Exception:
+            return None, None
+
+    wspans = [(_span(s), s.get("speaker") or "") for s in ws]
+    alive = clash = 0
+    for r in rs:
+        a, b = _span(r)
+        if a is None or b is None:
+            continue
+        spks, ov_total = set(), 0
+        for (sa, sb), spk in wspans:
+            if sa is None:
+                continue
+            ov = min(b, sb) - max(a, sa)
+            if ov > 0:
+                ov_total += ov
+                if spk:
+                    spks.add(spk)
+        if ov_total <= 0:
+            continue
+        if len(spks) == 1:
+            alive += 1
+        elif len(spks) > 1:
+            clash += 1
+    return {"w_segs": len(ws), "r_segs": len(rs),
+            "w_words": sum(len(s.get("words") or []) for s in ws),
+            "r_words": sum(len(s.get("words") or []) for s in rs),
+            "spk_alive": alive, "spk_clash": clash}
+
+
 # ── 写入 Resolve ────────────────────────────────────────────────────
 def _readback_segments(item):
     """读回一个媒体项的转录段数；读不到返回 0，调用出错返回 -1。
@@ -438,13 +575,21 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
         pass
 
     # 写前备份（避免把 Resolve 自己那份覆盖后再也拿不回来）
+    # ★ 只备份一次：bak 已存在（且非空）就不写。以前每次写前都备份，
+    #   第二次运行时备份到的正是我们上一轮写进去的文字，官方原文被永久
+    #   覆盖 —— 国参传奇那份带 228 个中文字的「官方转录」就是这么丢的
+    #   （它其实是我们自己的输出）。
     try:
         old = media.GetTranscription() or {}
         if (old.get("segments") or []):
             bak = (backup_key or "transcription") + ".transcription.bak.json"
-            with io.open(bak, "w", encoding="utf-8", newline="\n") as bf:
-                bf.write(json.dumps(old, ensure_ascii=False))
-            out["backup"] = bak
+            if os.path.exists(bak) and os.path.getsize(bak) > 2:
+                out["backup"] = bak
+                out["backup_kept"] = True     # 已有备份，本轮没覆盖
+            else:
+                with io.open(bak, "w", encoding="utf-8", newline="\n") as bf:
+                    bf.write(json.dumps(old, ensure_ascii=False))
+                out["backup"] = bak
     except Exception:
         pass
 

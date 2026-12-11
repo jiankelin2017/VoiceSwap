@@ -204,7 +204,10 @@ def media_file(name):
         p = mi.GetClipProperty("File Path") or ""
         p = str(p).strip()
         return p if p and os.path.exists(p) else ""
-    except Exception:
+    except (Exception, SystemExit):
+        # ★ 连不上 Resolve 时 _connect() 抛的是 SystemExit（不是 Exception），
+        #   只接 Exception 接不住 —— 它会一路穿到调用方。
+        #   media_file 的约定是"拿不到就返回空串"，所以这里必须一起接住。
         return ""
 
 
@@ -269,6 +272,28 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
     side_segs = (side or {}).get("segments") or []
     same_count = bool(side_segs) and len(cues) == len(side_segs)
 
+    # ★ 同条数也要校验【时间码】对不对得上。
+    #   伴生文件存的是 Resolve 的原始时间码，srt 里是导出的毫秒串 ——
+    #   两者本来应该逐条一致（差 1~2 帧是毫秒↔帧换算的正常误差）。
+    #   以前只看"条数一样"就按位置配对：用户把字幕块调换或重排之后，
+    #   文字会被静默写到别的时间段上，报告里看不出任何异常。
+    #   这里对不上就拒收 —— 写回 Resolve 是不可撤销的，宁可报错也不能错位。
+    if same_count:
+        bad = []
+        for i, (sf, ef, _t) in enumerate(cues):
+            bs = tc_to_frame(side_segs[i].get("start"), fps)
+            be = tc_to_frame(side_segs[i].get("end"), fps)
+            if bs is None or be is None:
+                continue
+            if abs(sf - bs) > 2 or abs(ef - be) > 2:
+                bad.append(i + 1)
+        if bad:
+            raise ValueError(
+                "SRT 的时间码和伴生文件对不上（第 %s 条），已拒绝写回。\n"
+                "  导回只改文字、时间码不能动 —— 你大概是调换或重排了字幕块。\n"
+                "  请重新导出一次、只改文字后再导回。"
+                % "、".join(str(b) for b in bad[:8]))
+
     segs, no_speaker = [], 0
     for i, (sf, ef, text) in enumerate(cues):
         if same_count:
@@ -279,7 +304,20 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
         else:
             start, end = s2tc(sf / float(fps), fps), s2tc(ef / float(fps), fps)
             speaker = _speaker_by_overlap(sf, ef, side_segs, fps)
+            # ★ 没有官方词槽时也要给出时间码：以前 words=[]，
+            #   remap_words 会退回"每字一个【无时间】word"，
+            #   而 transcription.validate 要求每个 word 都有合法时间码 →
+            #   降级路径 100% 失败，报的还是"第 N 段时间码非法"，指不到真因。
+            #   这里按整段均分造逐字词槽（有起始有结束），降级路径才真能用。
+            n_ch = max(1, len(text))
+            seg0 = sf / float(fps)                 # 段起点（秒）
+            step = (ef - sf) / float(fps) / float(n_ch)
             words = []
+            for k in range(n_ch):
+                a0 = seg0 + step * k
+                a1 = seg0 + step * (k + 1)
+                words.append({"start": s2tc(a0, fps), "end": s2tc(a1, fps),
+                              "text": ""})
         seg = {"start": start, "end": end, "text": text,
                "words": remap_words(words, text, fps) if not is_placeholder(text) else
                         (words or [{"text": text}])}
@@ -359,16 +397,52 @@ def apply_to_resolve(doc, clip_name, fps=0, refresh_state=True):
     except Exception:
         use_tl = None
 
-    res = TR.inject_doc(mp, use_tl, doc, f, media=clip, log=print)
+    # ★ 备份要落在项目 state 目录里：以前不传 backup_key，
+    #   inject_doc 用默认值 "transcription"，写出来的是【当前工作目录】下的
+    #   transcription.transcription.bak.json —— 面板是 Resolve 用 os.execute
+    #   拉起来的，工作目录通常不可写，备份很可能根本没生成，
+    #   而覆盖照样发生（写回 Resolve 是不可撤销的）。
+    bak_key = os.path.join(ROOT, "state", "roundtrip_%s" % (name or "media"))
+    try:
+        os.makedirs(os.path.dirname(bak_key), exist_ok=True)
+    except OSError:
+        pass
+    res = TR.inject_doc(mp, use_tl, doc, f, media=clip, backup_key=bak_key,
+                         log=print)
     if not res.get("ok"):
         print("写入失败：%s" % (res.get("err") or "未知原因"))
         return False
+    if not res.get("backup"):
+        print("⚠ 旧转录没备份成（目录不可写？）—— 这次覆盖不可撤销，请留意")
+    elif res.get("backup_kept"):
+        print("旧转录备份已存在，本轮未覆盖：%s" % res.get("backup"))
+    else:
+        print("旧转录已备份：%s" % res.get("backup"))
     after = clip.GetTranscription() or {}
     segs = after.get("segments") or []
     txt = "".join(s.get("text") for s in segs)
     print("回读：%d 段 / %d 字 / %d 词 / 说话人 %s"
           % (len(segs), len(txt), sum(len(s.get("words") or []) for s in segs),
              sorted({s.get("speaker") for s in segs if s.get("speaker")}) or "无"))
+
+    # ★ 写完要真的核对一遍：以前回读只打印，不与写入的 doc 比。
+    #   Resolve 只写进去一部分（权限、结构被裁）时，界面上只是一行"回读 N 段"，
+    #   人眼很容易忽略 —— 而写回是不可撤销的。
+    #   注意 Resolve 读回时会重新分段、插入 "(...)"，所以比的是【整份文字】。
+    want_segs = doc.get("segments") or []
+    want_txt = TR.strip_punctuation("".join(s.get("text") or "" for s in want_segs))
+    got_txt = TR.strip_punctuation(txt)
+    if want_txt:
+        if not got_txt:
+            print("⚠ 回读是空的：什么都没写进去")
+            return False
+        if want_txt[:24] not in got_txt:
+            print("⚠ 回读文字与写入的不一致：可能只写进去一部分")
+            return False
+        if len(got_txt) < len(want_txt) * 0.8:
+            print("⚠ 回读只有 %d 字、写入 %d 字：可能只写进去一部分"
+                  % (len(got_txt), len(want_txt)))
+            return False
 
     if refresh_state:
         try:
@@ -488,7 +562,12 @@ def main():
             else:
                 print("没有伴生文件：时间轴按 srt 毫秒折算（±1 帧），说话人会丢。")
         out = a.out or (os.path.splitext(srt)[0] + ".doc.json")
-        doc, rep = import_srt(srt, side, a.fps or None, out)
+        try:
+            doc, rep = import_srt(srt, side, a.fps or None, out)
+        except ValueError as e:
+            # ★ 时间码对不上这类问题要给人话，不要一屏 traceback
+            print("导回失败：%s" % e)
+            return 1
         print("SRT %d 条 / 伴生 %d 段 / 条数一致 %s / 帧率 %.2f"
               % (rep["cues"], rep["side"], rep["same_count"], rep["fps"]))
         print("无说话人段：%d" % rep["no_speaker"])

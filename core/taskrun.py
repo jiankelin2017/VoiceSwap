@@ -60,6 +60,23 @@ DICT_FILE = os.path.join(ROOT, "纠正词典.txt")
 
 PREVIEW_TTL = 600          # preview 结果 10 分钟内可以直接「确认导回」
 BUSY_WORDS = ("识别", "写入", "官方转写", "等待官方", "对齐")
+# ★ 终态：这些状态说明守护这一轮【已经结束】，不该再等它。
+#   以前只做子串判断，"已写入"里含"写入" → 每次面板任务都白等满 25 秒
+#   （面板的 is_busy 有同一个毛病，一起改了）。
+IDLE_STATES = ("", "已写入", "写入失败", "官方已转写", "官方未产出转录",
+               "对齐失败，保留官方原文", "无语音", "已停止", "待命")
+IDLE_PREFIX = ("已放弃", "上次失败", "对齐失败", "写入失败", "异常：")
+
+
+def _is_busy(state):
+    """守护现在是不是在干活。终态一律算"不忙"。"""
+    s = str(state or "")
+    if s in IDLE_STATES:
+        return False
+    for p in IDLE_PREFIX:
+        if s.startswith(p):
+            return False
+    return any(w in s for w in BUSY_WORDS)
 
 
 # ---------------------------------------------------------------- 结果文件
@@ -121,7 +138,7 @@ def _wait_idle(limit=25):
         alive = (st.get("running") or "0") == "1" and age <= max(6, int(st.get("check_sec") or 10) * 3)
         if not alive:
             return True
-        if not any(w in (st.get("state") or "") for w in BUSY_WORDS):
+        if not _is_busy(st.get("state")):
             return True
         time.sleep(0.4)
     return False
@@ -204,6 +221,29 @@ def _cfg(name):
         return {}
 
 
+def open_text(path):
+    """把文本文件直接打开给人看/改。
+
+    点「导出文字」的人，下一步就是改字，所以导出完立刻把清单摊在屏幕上，
+    省掉「自己去文件夹里翻」这一趟。优先走系统关联程序（装了 VSCode / Sublime
+    的人会用自己顺手的编辑器），弹出失败再退回记事本。
+
+    返回 True 表示已经叫起了打开动作（不保证窗口真的画出来了）。
+    """
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        os.startfile(path)                      # 只有 Windows 有
+        return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        subprocess.Popen(["notepad.exe", path])
+        return True
+    except Exception:
+        return False
+
+
 def _strip_on():
     """「去除标点」是不是勾着。
 
@@ -272,10 +312,13 @@ def do_export():
     except OSError:
         pass
     _logline("面板导出文字：%s（%d 条）→ %s" % (os.path.basename(txt), n, txt))
+    # 导出完直接把清单打开：面板上点「导出文字」的人，下一步就是改这份稿子
+    opened = open_text(txt)
     extra = "" if len(rows) == 1 else "（共 %d 个素材）" % len(rows)
+    tail = ("（已打开）" if opened else "") + ("" if not copied else "（已复制）")
     _pub("ok", "已导出 %d 条 → %s%s%s"
-         % (n, os.path.basename(txt), "（已复制）" if copied else "", extra),
-         txt=txt, srt=srt, media=nm, cues=n)
+         % (n, os.path.basename(txt), tail, extra),
+         txt=txt, srt=srt, media=nm, cues=n, opened=opened)
     return 0
 
 
@@ -312,7 +355,10 @@ def do_preview():
         return 1
     try:
         cues = aifix.parse_raw(srt)
-        raw = io.open(txt, encoding="utf-8-sig").read()
+        # ★ 用 aifix._read_text：它会依次试 utf-8-sig / utf-8 / gbk。
+        #   面板这里以前只认 utf-8-sig —— 用户拿记事本把清单另存成
+        #   ANSI(GBK)（Windows 记事本的默认）就读不出来，整条往返走不通。
+        raw = aifix._read_text(txt)
         rows, err, _num = aifix._parse_list(raw)
     except Exception as e:
         _pub("error", "读清单失败：%s: %s" % (type(e).__name__, e))
@@ -328,12 +374,24 @@ def do_preview():
                 ("，缺 " + "、".join(str(i) for i in lack[:8])) if lack else ""),
              txt=txt, srt=srt)
         return 1
-    diff = sum(1 for c in cues
-               if (got.get(c["idx"]) or "").replace("\n", " ").strip() != c["text"].strip())
+    changed = []
+    for c in cues:
+        old = (got.get(c["idx"]) or "").replace("\n", " ").strip()
+        new = c["text"].strip()
+        if old != new:
+            changed.append((c["idx"], old, new))
+    diff = len(changed)
     media = _media_of(srt)
     msg = "将导回 %s · %d 条 · 改于 %s" % (
         os.path.basename(txt), len(cues), _stamp(os.path.getmtime(txt)))
     msg += ("（改了 %d 条）" % diff) if diff else "（未改动）"
+    # ★ 把改动的条目摆出来（最多 5 条）：面板这边的人工闸只有这一行信息，
+    #   只给个数字的话，用户没法判断自己是不是改错了行。
+    #   用"；"分隔而不是换行 —— 面板是在一个单行标签里显示它的。
+    for idx, old, new in changed[:5]:
+        msg += "；%d: %s→%s" % (idx, old[:12] or "（空）", new[:12] or "（空）")
+    if diff > 5:
+        msg += "；…还有 %d 条" % (diff - 5)
     _pub("preview", msg, txt=txt, srt=srt, media=media, cues=len(cues))
     return 0
 
@@ -363,8 +421,12 @@ def do_apply():
     _pub("running", "正在写回 %s…" % os.path.basename(txt), txt=txt, srt=srt, media=media)
     with _Pause():
         try:
+            # ★ max_ratio 要用用户配的值：以前这里不传，
+            #   rebuild_from_list 永远用默认 0.5 —— 用户在 AI校正.json 里
+            #   调过的"改动幅度上限"在面板这条路上根本不生效。
             out_srt, changed, bad, moved = aifix.rebuild_from_list(
-                srt, txt, strip=_strip_on())
+                srt, txt, strip=_strip_on(),
+                max_ratio=float(aifix.load_cfg().get("max_ratio", 0.5)))
             doc, rep = SR.import_srt(out_srt, out_srt + ".speakers.json", None,
                                      out_srt[:-4] + ".doc.json")
             ok = SR.apply_to_resolve(doc, media, rep["fps"], refresh_state=True)
@@ -402,10 +464,8 @@ def do_dict():
     if not os.path.exists(path):
         _pub("error", "找不到词典文件：%s" % path)
         return 1
-    try:
-        subprocess.Popen(["notepad.exe", path])
-    except Exception as e:
-        _pub("error", "打开记事本失败：%s: %s" % (type(e).__name__, e))
+    if not open_text(path):
+        _pub("error", "打开词典失败：%s（可手动双击这个文件）" % path)
         return 1
     if created:
         _pub("ok", "已新建纠正词典并打开，写一行「错 = 对」保存即可")
@@ -541,6 +601,12 @@ def main(argv):
         return 2
     try:
         return fn()
+    except SystemExit as e:
+        # ★ SystemExit 也要接住：面板任务是独立进程，它一退出，
+        #   状态就永远停在"运行中"，用户以为卡死了。
+        #   （面板任务里凡是可能碰 Resolve 的地方都可能抛它。）
+        _pub("error", str(e) or "任务中断")
+        return 1
     except Exception as e:                 # 兜底：绝不让面板一直显示「运行中」
         _pub("error", "任务异常：%s: %s" % (type(e).__name__, e))
         return 1

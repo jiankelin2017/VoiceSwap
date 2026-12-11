@@ -79,14 +79,23 @@ def main():
         log("已写出：%s（%d 条）" % (out, n))
 
     if args.land and not args.dry_run:
-        rl = LAND.land(mp, tl, out, first_frame=rec[0][0], log=log)
+        rl = LAND.land(mp, tl, out, first_frame=rec[0][0], log=log,
+                      expect=len(rec))
         if rl.get("ok"):
             log("已落轨：S%d 共 %d 条" % (rl["track"], rl["total"]))
+            if rl.get("short"):
+                log("⚠ 丢了 %d 条（Resolve 吞掉了零长/重叠的条目）"
+                    % rl["short"])
         else:
             log("落轨失败：%s" % rl.get("err"))
             return 6
 
-    if args.inject:
+    # ★ dry-run 只统计、不写盘，更不许改 Resolve。
+    #   以前 --dry-run --inject 照样重建了转录 —— 干跑一次就把
+    #   用户的转录改掉了，这是 dry-run 最不该有的副作用。
+    if args.inject and args.dry_run:
+        log("dry-run：不重建 Resolve 转录")
+    elif args.inject:
         doc = retime.build_doc(src_kept, fps)
         media = None
         try:

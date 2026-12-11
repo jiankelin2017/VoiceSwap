@@ -53,6 +53,13 @@ copy /y "..\vsctl.cmd" "payload\" >nul
 if exist "..\config.example.json" copy /y "..\config.example.json" "payload\" >nul
 rem count with python: "for /f ... | find /c" hangs when stdin is not a console
 "%PY%" -c "import os;print('      files:', sum(len(f) for _,_,f in os.walk('payload')))"
+rem ---- payload freshness gate -------------------------------------------
+rem The payload dir is rebuilt from source every time, but a missed copy or
+rem   a stale artifact can still ship old code. 1.3.1.0 fixed the quoting in
+rem   make_vbs() (autostart 800A0401) while the released package still had
+rem   the broken panel inside.  Verify before packaging.
+"%PY%" check_payload.py
+if errorlevel 1 goto fail
 
 echo [2/4] zip package
 "%PY%" -X utf8 make_zip.py

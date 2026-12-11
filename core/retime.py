@@ -94,7 +94,7 @@ def write_srt(cues, path, fps):
     lines = []
     for i, (s, e, t) in enumerate(cues, 1):
         lines.append("%d\n%s --> %s\n%s\n" % (i, _ts(s, fps), _ts(e, fps), t))
-    tmp = path + ".tmp"
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)

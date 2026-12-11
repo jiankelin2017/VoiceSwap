@@ -92,6 +92,11 @@ def cmd_start():
 
 
 def cmd_stop():
+    # ★ 守护没在跑时别假装"已请求停止"：写 STOP 文件没人消费，
+    #   还会把下一次启动挡一次（面板/用户都会以为是"点了没反应"）。
+    if not running_pid():
+        print("守护未在运行，无需停止（未写 STOP 文件）")
+        return 0
     with open(STOP, "w", encoding="utf-8") as f:
         f.write("stop\n")
     print("已写 STOP 文件：守护会在下一轮退出（识别中则等当前素材结束）")

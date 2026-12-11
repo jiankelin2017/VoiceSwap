@@ -158,6 +158,26 @@ def main():
         else:
             os.remove(res["backup"])
 
+        # ★ 备份只写一次：bak 已存在时不许被我们下一轮的输出覆盖。
+        #   国参传奇的官方原文就是这么丢的 —— 第二次运行时「备份」到的是
+        #   我们上一轮写进去的文字。
+        bak = tmp + ".transcription.bak.json"
+        sentinel = '{"segments":[{"text":"官方原文"}]}'
+        io.open(bak, "w", encoding="utf-8").write(sentinel)
+        media2 = Media(old={"segments": [{"text": "我们的上一轮输出"}]})
+
+        class It3(Item):
+            def GetMediaPoolItem(self):
+                return media2
+        r3 = TR.inject(None, MediaTL([It3(0, 3000, 0)], tli=Media("T3")),
+                       tmp, log=lambda *_: None)
+        kept = io.open(bak, encoding="utf-8").read()
+        if kept != sentinel:
+            fails.append("已有备份被覆盖：%r" % (kept[:40],))
+        if not r3.get("backup_kept"):
+            fails.append("没标出「备份已存在」：%r" % (r3.get("backup_kept"),))
+        os.remove(bak)
+
         # 没有 SetTranscription 的老版本 → 明确报错
         class OldMedia(Media):
             SetTranscription = None
@@ -187,9 +207,18 @@ def main():
             fails.append("media_file 变速应拒绝：%r" % (why,))
 
         # 分词：中文按词（jieba）、ASCII 连续算一个；时间严格递增、收尾对齐
-        toks = TR.split_tokens("S19赛季开始了")
-        if toks != ["S19", "赛季", "开始", "了"]:
-            fails.append("分词：%r" % (toks,))
+        # ★ 真词切分要 jieba。装好的机器一定有（安装器把 jieba 一起装上，
+        #   装完的导入校验里也会查它）；开发机没装 jieba 时退到"用户词典
+        #   最长匹配"，这条精确断言跳过 —— 但下面"词典词整体保留"必须过：
+        #   退路也不能把专有名词切碎。
+        TR.split_tokens("测试")          # 触发一次 jieba 加载
+        if TR._JIEBA["mod"] is not None:
+            toks = TR.split_tokens("S19赛季开始了")
+            if toks != ["S19", "赛季", "开始", "了"]:
+                fails.append("分词：%r" % (toks,))
+        else:
+            print("  · 本机没装 jieba：跳过真词切分断言"
+                  "（安装器会装，装完的导入校验里会查）")
         toks2 = TR.split_tokens("好，走吧。")
         if toks2 != ["好，", "走", "吧。"]:
             fails.append("标点应粘在前一个词上：%r" % (toks2,))

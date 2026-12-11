@@ -141,7 +141,9 @@ def main():
             % (res["segments"], res["words"], res["media"],
                "✓" if res.get("timeline_item") else "×"))
         if res.get("backup"):
-            log("  旧转录已备份：%s" % res["backup"])
+            log("  旧转录备份%s：%s"
+                % ("（已存在，未覆盖）" if res.get("backup_kept") else "已保存",
+                   res["backup"]))
         log("下一步：打开 Resolve 的「文本」面板 —— 里面应该是我们的中文了。")
         return 0
     log("转录未写入：%s" % (res.get("err") or res.get("note") or "未知原因"))

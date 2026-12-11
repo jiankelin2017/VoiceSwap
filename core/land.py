@@ -56,14 +56,18 @@ def _ensure_track(tl, log=print):
     return n2, True
 
 
-def land(mp, tl, srt_path, first_frame=0, log=print):
-    """把 SRT 落到 VoiceSwap 轨。返回 dict：ok/placed/track/total/err。
+def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
+    """把 SRT 落到 VoiceSwap 轨。返回 dict：ok/placed/track/total/err/short。
 
     ★ 落点校正：Resolve 的 AppendToTimeline 对字幕有时会**追加到时间线末尾**
       （而不是按 SRT 时间码从 0 铺开）。所以落完检查首条位置，偏了就用
       MoveItems 把整条轨平移回 `first_frame`。
+    ★ expect：调用方知道 SRT 有多少条。Resolve 会吞掉个别字幕（零长/重叠
+      的条目，v1.28 实测 2169 条只落上 2168 条），少落了几条要报出来，
+      不能让人以为全上去了。
     """
-    out = {"ok": False, "placed": 0, "track": 0, "total": 0, "err": ""}
+    out = {"ok": False, "placed": 0, "track": 0, "total": 0, "err": "",
+           "short": 0}
     if not os.path.exists(srt_path):
         out["err"] = "找不到 SRT：%s" % srt_path
         return out
@@ -92,13 +96,6 @@ def land(mp, tl, srt_path, first_frame=0, log=print):
             except Exception:
                 pass
 
-        old = tl.GetItemListInTrack("subtitle", target) or []
-        if old:
-            try:
-                tl.DeleteClips(old, False)
-            except Exception as e:
-                log("[land] 清旧字幕失败：%s" % e)
-
         # 播放头钉在时间线起点：Resolve 按 SRT 内部时间码铺开，
         # 但它【只认播放头】、不认 recordFrame —— 播放头不在起点就会整体后移
         import time as _t
@@ -111,16 +108,46 @@ def land(mp, tl, srt_path, first_frame=0, log=print):
         except Exception as e:
             log("[land] 播放头定位失败：%s" % e)
 
+        # ★ 先导入、后清旧。
+        #   原来是"先删旧字幕、再导入" —— 导入失败时用户原来那轨字幕
+        #   已经没了（轨子被清空，而新的一条也没落上）。
+        #   导入成功再清：失败就保持原样，破坏性动作放在最后一步。
         got = mp.ImportMedia([srt_path]) or []
         if not got:
-            out["err"] = "SRT 导入媒体池失败"
+            out["err"] = "SRT 导入媒体池失败（原来的字幕没动）"
             return out
+
+        old = tl.GetItemListInTrack("subtitle", target) or []
+        if old:
+            try:
+                tl.DeleteClips(old, False)
+            except Exception as e:
+                # ★ 清不掉旧字幕就【中止】落轨。
+                #   接着往下追加的话，新旧两套字幕会叠在同一轨上，
+                #   条数反而比 SRT 还多 —— "少落了几条"的检查也就
+                #   看不出来了（total > expect，永远不告警）。
+                out["err"] = ("清旧字幕失败，已中止落轨（原来的字幕没动）：%s" % e)
+                log("[land] " + out["err"])
+                return out
+            still = tl.GetItemListInTrack("subtitle", target) or []
+            if still:
+                # DeleteClips 有时不抛异常、只是没删干净
+                out["err"] = ("旧字幕没清干净（还剩 %d 条），已中止落轨" % len(still))
+                log("[land] " + out["err"])
+                return out
+
         added = mp.AppendToTimeline([{"mediaPoolItem": got[0]}]) or []
         out["placed"] = len(added)
         out["total"] = len(tl.GetItemListInTrack("subtitle", target) or [])
         out["ok"] = out["total"] > 0
         if not out["ok"]:
             out["err"] = "字幕条数为 0"
+        elif expect and out["total"] < expect:
+            # ★ Resolve 会吞掉个别字幕（零长/重叠的条目）。
+            #   以前这里一声不吭，用户以为全上去了。
+            out["short"] = expect - out["total"]
+            log("[land] ⚠ SRT %d 条 → 落轨 %d 条，丢了 %d 条"
+                % (expect, out["total"], out["short"]))
 
         # 落点校正：首条不在 first_frame 就整体平移
         items = tl.GetItemListInTrack("subtitle", target) or []

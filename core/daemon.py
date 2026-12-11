@@ -330,13 +330,17 @@ def _cache_get(key):
     return hit
 
 
-def _cache_put(key, blocks):
+def _cache_put(key, blocks, words=None):
     """只缓存**原始识别块**，不缓存 doc。
 
     因为 doc 是"块 + 词典修正 + 去标点"算出来的，词典一改 doc 就过期了；
     块是 ASR 的产物（几十分钟的活），缓存它才有意义。doc 重建只要几毫秒。
+
+    ★ 1.3.6.4：逐字时间线（words）和块是同一份 ASR 产物，必须一起缓存 ——
+      只缓存块的话，命中缓存的那一轮就退回"段内均分假时间"，同一素材
+      两次运行的结果会不一致。
     """
-    _DOC_CACHE[key] = {"blocks": blocks, "t": time.time()}
+    _DOC_CACHE[key] = {"blocks": blocks, "words": words or [], "t": time.time()}
     while len(_DOC_CACHE) > _DOC_CACHE_MAX:
         oldest = min(_DOC_CACHE, key=lambda k: _DOC_CACHE[k]["t"])
         _DOC_CACHE.pop(oldest, None)
@@ -690,28 +694,73 @@ def _chain_ready(media, mpath, cfg):
     return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
 
 
-def _chain_doc(media, blocks, fps, cfg):
+def _chain_doc(media, blocks, fps, cfg, words_abs=None):
     """把我们的识别结果对齐到官方转录结构上。返回 (doc, 说明)。
 
     对齐失败一律不写：宁可不改，也不能把文字写错段。
+
+    ★ 结构判据：先判官方结构值不值得借。不值得（词级时间基本缺失）就
+      **一个字都不写**，由上层保留官方原文 —— 以前会退到「用我们自己的段」，
+      实测那等于把字幕粒度压成 16~60 秒一段，用户已定删掉这条兜底。
+
+    ★ 1.3.6.4：words_abs 是我们自己的逐字时间线（绝对时间）。以前这里写
+      `our = [(s, e, t, []) ...]` —— 第四个字段恒空，逐字时间在这一步被
+      整体丢掉，下游 chain_align 只能段内均分。接上之后切点和词时间都是
+      真实的，不再靠"官方词槽 + 吸附"猜。
     """
     official = media.GetTranscription() or {}
     osegs = official.get("segments") or []
     if not osegs:
         return None, "官方转录为空"
-    our = [(float(s), float(e), t, []) for s, e, t in blocks]
+    our = CHAIN.attach_words(blocks, words_abs)
     strip = bool(cfg.get("strip_punct", True))
     try:
         new, _rep, st = CHAIN.align(osegs, our, fps, strip=strip)
     except Exception as e:
         return None, "对齐异常（%s: %s）" % (type(e).__name__, e)
+    mode = st.get("mode") or "borrow"
+    # ★ 官方结构不可用：一个字都不写，保留官方原文（用户已定删掉自有段兜底）。
+    if mode == "refuse":
+        m = st.get("struct_metrics") or {}
+        log("  [结构] 不可用（%s：%d 段 / 均 %.1fs / 均 %.0f 字 / 最长词 %.1fs）"
+            % (st.get("struct_why") or "?", m.get("voiced", 0),
+               m.get("avg_dur", 0.0), m.get("avg_chars", 0.0),
+               m.get("max_word", 0.0)))
+        return None, "官方结构不可用（%s），保留官方原文" % (st.get("struct_why") or "?")
+    # ★ 只有 borrow 一种模式：必须与官方逐段一致（段数 / 时间码 / 说话人）。
     errs = CHAIN.verify(osegs, new, fps)
     if errs:
         return None, "对齐校验失败：" + errs[0]
     if st["filled"] == 0:
         return None, "一个段都没填上（识别结果可能是空的）"
-    log("  原生转录对齐：%d 字 → %d 个有声段，丢弃 %d"
-        % (st["chars"], st["filled"], st["dropped"]))
+    log("  原生转录对齐：%d 字 → %d 个有声段（静音 %d 段 / 顺延 %d 字 / 丢弃 %d）"
+        % (st["chars"], st["filled"], st.get("mute", 0),
+           st.get("pushed", 0), st["dropped"]))
+    # ★ 静音段幻觉字：整段落在官方 "(...)" / "(Music)" 里的我们的段已被丢弃。
+    if st.get("mute_segs"):
+        log("  [静音] 剔除幻听 %d 段 / %d 字（官方标为非语音的区间）"
+            % (st["mute_segs"], st.get("mute_chars", 0)))
+    # ★ #4：断句质量的直接指标 —— 超长段是"断句崩"的信号。
+    if st.get("fat"):
+        log("  [断句] ⚠ 超长段 %d 个（最长 %d 字）—— 官方段结构可能过粗"
+            % (st["fat"], st.get("max_chars", 0)))
+    else:
+        log("  [断句] 最长段 %d 字，无超长段" % st.get("max_chars", 0))
+    # ★ 切点来源分布（#0 诊断）：看"用官方文字找锚点"到底命不命中。
+    #   time 占绝对多数 = 官方文字与我们的文字对不上，切点靠均分的假时间切，
+    #   这正是"字更准了但断句变乱"的根因。
+    log("  [切点] 边界 %d 个：时间 %d / 官方结尾 %d / 官方开头 %d / 无间隙 %d"
+        % (st.get("cut_bounds", 0), st.get("cut_time", 0),
+           st.get("cut_tail", 0), st.get("cut_head", 0), st.get("cut_nogap", 0)))
+    # ★ 1.3.6.4：时间锚点质量。timed_segs = 0 说明逐字时间没接上，
+    #   这一轮仍然靠官方词槽 + 吸附（差 0.2~0.4 秒）。
+    if st.get("timed_segs"):
+        log("  [时间] 逐字锚点：%d/%d 段（我们 %d 个词 / 覆盖 %d 字）"
+            % (st["timed_segs"], st.get("filled", 0),
+               st.get("our_words", 0), st.get("timed_chars", 0)))
+    else:
+        log("  [时间] ⚠ 没有逐字时间 → 退回官方词槽 + 吸附（时间会差 0.2~0.4 秒）")
+    log("  [结构] 可用（%s）→ 沿用官方段边界" % (st.get("struct_why") or "?"))
     return {"language": official.get("language") or "zh-CN", "segments": new}, \
            "填入 %d 段 / %d 字" % (st["filled"], st["chars"])
 
@@ -723,16 +772,22 @@ class Worker:
         self.cfg = cfg
         self.backend = backends.get(cfg.get("backend"),
                                     model=(cfg.get("model") or None), log=log)
+        self.last_stats = {}          # 最近一次识别的诊断信息
         self.sink = sinks.get(cfg.get("sink"))
         log("后端：%s（可用=%s）" % (self.backend.name, self.backend.available()))
         if not self.backend.available():
             log("后端不可用：%s" % self.backend.reason())
 
-    def transcribe(self, path, on_progress=None, on_stage=None):
-        return self.backend.transcribe(path,
-                                       chars=int(self.cfg.get("chars") or 12),
-                                       log=log, progress=on_progress,
-                                       stage=on_stage)
+    def transcribe(self, path, on_progress=None, on_stage=None, need_words=False):
+        blocks = self.backend.transcribe(path,
+                                          chars=int(self.cfg.get("chars") or 12),
+                                          log=log, progress=on_progress,
+                                          stage=on_stage,
+                                          need_words=need_words)
+        # ★ 把后端的诊断信息带出来（失败段数 / 首个错误）。
+        #   没有它，do_one 分不清"这段没声音"和"所有片段都抛异常"。
+        self.last_stats = getattr(self.backend, "last_stats", None) or {}
+        return blocks
 
     def apply(self, mp, tl, doc, fps, media, backup_key):
         return self.sink.apply(mp, tl, doc, fps, media=media,
@@ -984,8 +1039,12 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
             except Exception:
                 pass
 
+    # ★ 1.3.6.4：逐字时间线（绝对时间）。新识别从 stats 里取，命中缓存从
+    #   缓存里取 —— 两条路都必须有，否则同一素材跑两次结果不一样。
+    words_abs = []
     if hit is not None:
         blocks = hit["blocks"]
+        words_abs = hit.get("words") or []
         log("  命中识别缓存%s" % ("，按官方结构重新对齐"
                                  if chain else "，直接写入（省掉一次识别）"))
     else:
@@ -993,7 +1052,10 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         hb.start()
         try:
             blocks = worker.transcribe(mpath, on_progress=on_prog,
-                                       on_stage=on_stage)
+                                       on_stage=on_stage,
+                                       # ★ 1.3.6.4：链式路径要逐字时间，短片段
+                                       #   也必须对齐（见 Engine._need_align）。
+                                       need_words=bool(chain))
         except Stopped:
             log("用户停止：中止当前识别")
             if ph:
@@ -1007,13 +1069,31 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         finally:
             hb_stop.set()
         if not blocks:
+            # ★ 必须区分"这段没声音"和"所有片段都识别失败"。
+            #   引擎把失败段数算在 stats["failed"] 里。以前 stats 被丢掉，
+            #   守护只看到 blocks 为空 → 一律记成"无语音（EMPTY）"，
+            #   而 EMPTY 在下一轮被 _needs_work 判成"已跳过" →
+            #   这条素材【永远不再重试】，一次 CUDA OOM 就能让它永久没有字幕。
+            st = getattr(worker, "last_stats", None) or {}
+            failed = int(st.get("failed") or 0)
+            if failed:
+                err = str(st.get("first_error") or "识别失败")
+                log("  %d 段识别失败（%s）：本轮不算无语音，走失败退避重试"
+                    % (failed, err[:140]))
+                if ph:
+                    _clear_placeholder(media)
+                _LAST_FAIL[0] = "识别失败：%s" % err
+                notify.notify("fail", cfg, media, base, "识别失败：%s" % err)
+                _pub(cfg, state="识别失败", timeline=tl_name, media=base, pct=0)
+                return False
             log("  没有识别到字幕，记为无语音（不再重试）")
             if ph:
                 _clear_placeholder(media)
             _save_state(mpath, "EMPTY", 0, _cfg_sig(cfg))
             _pub(cfg, state="无语音", timeline=tl_name, media=base, pct=0)
             return "empty"
-        _cache_put(key, blocks)
+        words_abs = (getattr(worker, "last_stats", None) or {}).get("words") or []
+        _cache_put(key, blocks, words_abs)
 
     # ★ 纠正词典：识别之后、建 doc / 对齐官方结构之前。
     #   只换字，时间轴、段边界、词槽全不动；两种模式和 SRT 导出都吃到。
@@ -1041,9 +1121,11 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     if chain:
         # 原生转录：官方结构已稳定，把文字对齐进去（不重新分段）
         _pub(cfg, state="对齐官方结构…", timeline=tl_name, media=base, pct=100)
-        doc, cerr = _chain_doc(media, blocks, fps, cfg)
+        doc, cerr = _chain_doc(media, blocks, fps, cfg, words_abs=words_abs)
         if doc is None:
-            log("  原生转录对齐失败，保留官方原文：%s" % cerr)
+            # ★ 日志说清「没写」而不是「失败」：结构不可用是故意不写。
+            #   面板状态串保持原样 —— 面板靠它判断终态，改字要同步改契约。
+            log("  原生转录未写入，保留官方原文：%s" % cerr)
             _LAST_FAIL[0] = "对齐失败：%s" % cerr
             notify.notify("fail", cfg, media, base, cerr)
             _pub(cfg, state="对齐失败，保留官方原文", timeline=tl_name,
@@ -1091,16 +1173,51 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     _CHAIN.pop(mpath, None)         # 写完了：下次要重做时重新计"等官方"的计时
     _FAIL.pop(mpath, None)          # 成功就清掉失败计数
     log("  写入成功：%d 段 / %d 词（指纹 %s）" % (res["segments"], res["words"], fp2))
+    # ★ #6：写入后结构衰减。Resolve 会自己重排，这里量一下"借来的结构还剩多少"。
+    try:
+        mm = TR.measure_struct(doc, cur2, fps)
+        log("  [结构] 写入 %d 段/%d 词 → 回读 %d 段/%d 词"
+            "（段合并 %d，说话人存活 %d，冲突 %d）"
+            % (mm["w_segs"], mm["w_words"], mm["r_segs"], mm["r_words"],
+               mm["w_segs"] - mm["r_segs"], mm["spk_alive"], mm["spk_clash"]))
+        if mm["spk_clash"] > 0:
+            log("  [结构] ⚠ %d 段合并后跨了多个说话人，标签归属不可靠"
+                % mm["spk_clash"])
+    except Exception as e:
+        log("  [结构] 衰减度量失败（不影响写入）：%s: %s"
+            % (type(e).__name__, e))
     nchars = sum(len(s.get("text") or "") for s in (doc.get("segments") or []))
     notify.notify("done", cfg, media, base, "%d 段 / %d 字" % (res["segments"], nchars))
-    # 可选：SRT 跟原视频放一起（去标点，交付用）；失败不影响转录
+    # 可选：SRT 跟原视频放一起；失败不影响转录
+    #   ★ 标点策略跟转录正文保持一致：strip_punct 打开 → 全去（老行为）；
+    #     关掉 → 保留标点，只去句号（选项 B，见 chain_align.DROP_PUNCT）。
+    _sp = bool(cfg.get("strip_punct", True))
+
+    def _srt_txt(t):
+        return TR.strip_punctuation(t) if _sp else CHAIN.clean_out(t)
+
     if cfg.get("srt_export", True):
+        # ★ SRT 从【真正写进 Resolve 的那份 doc】出，不再从 blocks 出：
+        #   borrow 模式下 doc 的段边界用的是官方时间码，blocks 是识别器自己的
+        #   块；两边各写一份会出现「SRT 和转录不是同一份字幕」。
+        #   非语音段（"(...)" / "(Music)"）与空文本不进 SRT。
+        cues = []
+        for s in (doc.get("segments") or []):
+            if CHAIN.is_placeholder(s.get("text")):
+                continue
+            t = _srt_txt(s.get("text") or "")
+            if not t:
+                continue
+            try:
+                cues.append((CHAIN.tc2s(s["start"], fps),
+                             CHAIN.tc2s(s["end"], fps), t))
+            except Exception:
+                continue
         try:
             import asr_engine as _E
             srt_path = os.path.splitext(mpath)[0] + ".srt"
-            _E.write_srt([(s, e, TR.strip_punctuation(t)) for s, e, t in blocks],
-                         srt_path)
-            log("  SRT：%s" % srt_path)
+            _E.write_srt(cues, srt_path)
+            log("  SRT：%s（%d 条，与转录同一份）" % (srt_path, len(cues)))
         except Exception as e:
             # 原视频目录不可写（只读盘/网络盘）→ 退回项目 output 目录
             try:
@@ -1108,9 +1225,9 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
                 srt_path = os.path.join(ROOT, "output",
                                         os.path.splitext(os.path.basename(mpath))[0] + ".srt")
                 os.makedirs(os.path.dirname(srt_path), exist_ok=True)
-                _E.write_srt([(s, e, TR.strip_punctuation(t)) for s, e, t in blocks],
-                             srt_path)
-                log("  SRT（原目录不可写，改放这里）：%s" % srt_path)
+                _E.write_srt(cues, srt_path)
+                log("  SRT（原目录不可写，改放这里）：%s（%d 条，与转录同一份）"
+                    % (srt_path, len(cues)))
             except Exception as e2:
                 log("  写 SRT 失败（不影响转录）：%s / %s" % (e, e2))
     # ★ 面板重绘统一放到本轮全部写完之后做一次（见 run_once 末尾），
@@ -1327,7 +1444,11 @@ def run_once(rs, worker, cfg, adopt=False):
                 continue
             if mi is None:
                 continue
-            consider(mi, path, tl, resolve_io.timeline_fps(tl), False, "chain",
+            # ★ chain 模式写的是【素材源时间码】，不是时间线帧。必须用素材
+            #   自己的帧率：实测素材 25fps / 时间线 30fps 时，用 30 解析
+            #   25fps 的时间码会偏（"00:04:31:17" 差 0.11s），生成的时间码
+            #   也会被 Resolve 按 25fps 解读到错位置。
+            consider(mi, path, tl, _media_fps(mi), False, "chain",
                      chain=True)
 
     if not todo:

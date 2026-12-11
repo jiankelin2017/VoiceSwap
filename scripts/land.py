@@ -54,12 +54,16 @@ def main():
         log("dry-run：不落轨")
         return 0
 
-    res = LAND.land(mp, tl, args.srt, first_frame=(cues[0][0] if cues else 0), log=log)
+    res = LAND.land(mp, tl, args.srt, first_frame=(cues[0][0] if cues else 0),
+                    log=log, expect=len(cues))
     if not res.get("ok"):
         log("落轨失败：%s" % res.get("err"))
         return 4
     log("已落轨：S%d 共 %d 条（本次追加 %d 条）"
         % (res["track"], res["total"], res["placed"]))
+    if res.get("short"):
+        log("⚠ SRT %d 条里丢了 %d 条（Resolve 吞掉了零长/重叠的条目）"
+            % (len(cues), res["short"]))
     return 0
 
 

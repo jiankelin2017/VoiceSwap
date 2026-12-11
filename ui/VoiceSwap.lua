@@ -119,14 +119,49 @@ local SINK_TEXT = { ["api"] = "官方接口" }
 local BUSY_WORDS = { "识别", "写入", "官方转写", "等待官方", "对齐",
                      "等面板任务结束", "预识别", "启动中" }
 
+-- ★ 终态：这些状态说明这一轮【已经结束】，守护没在干活。
+--   以前 is_busy 只做子串匹配，于是：
+--     "已写入"           含 "写入"     → 被判成忙
+--     "写入失败"         含 "写入"     → 被判成忙
+--     "官方已转写"       含 "官方转写" → 被判成忙
+--     "对齐失败，保留官方原文" 含 "对齐"   → 被判成忙
+--   守护异常退出后状态停在 "已写入"，于是"启动"键永久灰掉，而状态栏
+--   显示的是"已就绪"——界面自相矛盾，用户在面板里再也拉不起守护。
+--   （taskrun.py 的 BUSY_WORDS 有同一个毛病：面板任务每次都白等满 25 秒。）
+local IDLE_STATES = {
+    [""] = true, ["已写入"] = true, ["写入失败"] = true,
+    ["官方已转写"] = true, ["官方未产出转录"] = true,
+    ["对齐失败，保留官方原文"] = true,
+    ["无语音"] = true, ["已停止"] = true, ["待命"] = true,
+}
+-- 这些也是终态，只是守护把原因拼在状态词后面
+local IDLE_PREFIX = { "已放弃", "上次失败", "对齐失败", "写入失败", "异常：" }
+
 local function is_busy(st)
     if not st then return false end
     local s = tostring(st.state or "")
-    if s == "" then return false end
+    if IDLE_STATES[s] then return false end
+    for _, p in ipairs(IDLE_PREFIX) do
+        if s:sub(1, #p) == p then return false end
+    end
     for _, w in ipairs(BUSY_WORDS) do
         if s:find(w, 1, true) then return true end
     end
     return false
+end
+
+-- ★ 守护到底活没活着：`running==1` 不够。
+--   守护被强制终止（关控制台窗口 / 任务管理器结束 / 原生崩溃）时不会走到
+--   退出那一段，状态文件就永远停在 running=1、state=上一轮，
+--   pid 文件也留在那里。面板只要信 running，就会把「停止」「立即检查」
+--   一起点亮，用户点了停止什么也不发生（守护根本不在）。
+--   判据：running=1 **并且** 心跳 t 新鲜（check_sec×3，至少 6 秒）。
+local function is_live(st)
+    if not st then return false end
+    if (tonumber(st.running) or 0) ~= 1 then return false end
+    local age = os.time() - (tonumber(st.t) or 0)
+    local sec = tonumber(st.check_sec) or 10
+    return age <= math.max(6, sec * 3)
 end
 
 -- ── 纯文本解析工具 ──────────────────────────────────────────────────────
@@ -609,6 +644,17 @@ local function enum_set(id, value)
             end
         end
     end
+    -- ★ 白名单外的取值（比如手工把 config.json 写成 chain_settle_rounds=5）：
+    --   以前这里直接落空返回，e.ready 永远为假 → enum_poll 每次都 return，
+    --   用户再也改不动这一项（控件彻底失灵）。改成照样认下这个值，
+    --   并把原值显示出来 —— 面板要显示实际生效的值。
+    e.applied = value
+    e.ready = true
+    if e.kind == "combo" then
+        pcall(function() o.CurrentText = tostring(value) end)
+    else
+        pcall(function() o.Text = tostring(value) end)
+    end
 end
 
 local function enum_get(id)
@@ -1063,15 +1109,16 @@ local function push_ai_cfg(key)
         hint("补充要求太长了（" .. #custom .. " 字），压到 2000 字以内再存", 20)
         return false
     end
-    local f = io.open(STATE .. "\\ai_cfg.set", "wb")
-    if not f then
+    -- ★ 走 write_flag（.part + rename）：这个文件同族的其它 11 个 .set
+    --   都是原子写的，只有它直接截断写 —— 守护正好在写一半时读走，
+    --   拿到的就是半截 JSON。
+    local payload = '{"base_url":"' .. jesc(url) .. '","model":"' .. jesc(model)
+            .. '","api_key":"' .. jesc(key or "")
+            .. '","custom_prompt":"' .. jesc(custom) .. '"}'
+    if not write_flag("ai_cfg.set", payload) then
         hint("写设置文件失败：" .. STATE .. "\\ai_cfg.set", 15)
         return false
     end
-    f:write('{"base_url":"' .. jesc(url) .. '","model":"' .. jesc(model)
-            .. '","api_key":"' .. jesc(key or "")
-            .. '","custom_prompt":"' .. jesc(custom) .. '"}')
-    f:close()
     return run_task("aicfg")
 end
 
@@ -1338,16 +1385,20 @@ local function refresh()
     else
         local age = os.time() - (tonumber(st.t) or 0)
         local running = (tonumber(st.running) or 0) == 1
-        local sec = tonumber(st.check_sec) or 10
-        local alive = running and age <= math.max(6, sec * 3)
+        local live = is_live(st)
         local stext = tostring(st.state or "")
         local err = stext:find("异常") ~= nil or stext:find("失败") ~= nil
+        -- ★ running=1 但心跳过期 = 守护已经被强制终止（没走到退出那段）。
+        --   这时不能显示上一轮的「已就绪」，也不能把停止/检查点亮。
+        local dead = running and not live
         local color = err and "#F09595"
-            or (alive and "#C0DD97" or (running and "#FAC775" or "#8A8A8A"))
+            or (live and "#C0DD97" or (dead and "#8A8A8A" or "#8A8A8A"))
+        local shown = STATE_TEXT[stext] or ((stext ~= "") and stext or "待命")
+        if dead then shown = "已退出" end
         dot.StyleSheet = "font-size:15px;color:" .. color .. ";"
-        state.Text = STATE_TEXT[stext] or ((stext ~= "") and stext or "待命")
+        state.Text = shown
         state.StyleSheet = "font-size:17px;font-weight:bold;color:" .. color .. ";"
-        if alive then
+        if live then
             local q, qi = tonumber(st.queue) or 0, tonumber(st.qi) or 0
             local n = tonumber(st.watch) or 0
             if q > 1 then
@@ -1357,8 +1408,8 @@ local function refresh()
             else
                 sub.Text = "守护中"
             end
-        elseif running then
-            sub.Text = "守护可能已退出"
+        elseif dead then
+            sub.Text = "守护没有正常退出，点「启动」重新拉起"
         else
             sub.Text = "已停止，点「启动」继续"
         end
@@ -1371,12 +1422,13 @@ local function refresh()
             .. (SINK_TEXT[st.sink] or ((st.sink ~= "") and st.sink or "—"))
         win:Find("QueueLbl").Text = "队列：" .. tostring(tonumber(st.queue) or 0)
 
-        -- ★ 识别 / 写入 / 官方转写 / 对齐 进行中：启动键必须灰掉。
-        --   判定词表和守护进程自己的一致（见 BUSY_WORDS），别再漏。
-        local busy = is_busy(st)
-        set_btn("StartBtn", "primary", (not alive) and (not busy))
-        set_btn("StopBtn", "danger", running)
-        set_btn("CheckBtn", "accent", running)
+        -- ★ 三个键一律以「守护是不是真活着」为准：
+        --   启动 = 只有不在跑时才亮（忙不忙只在 live 时有意义，否则中途
+        --   被杀留下的「识别中…」会让启动键永久灰掉）
+        --   停止 / 立即检查 = 只有 live 时才亮。
+        set_btn("StartBtn", "primary", not live)
+        set_btn("StopBtn", "danger", live)
+        set_btn("CheckBtn", "accent", live)
 
         -- 写入成功 → 几秒后自动关窗（可在操作条上关掉这个行为）
         if stext == "已写入" and tonumber(st.t) and tonumber(st.t) ~= lastDoneT
@@ -1449,8 +1501,17 @@ local function refresh()
     if ac then ac.Checked = file_exists(AUTOSTART) end
 
     -- ── 字幕工具 ──────────────────────────────────────────────────────
+    -- ★ 去除标点：也要走 pending —— 守护下一轮才把标记读走，
+    --   中间这几秒 status.lua 里还是旧值。以前这里直接用守护的值，
+    --   1 秒后就被旧值覆盖，开关肉眼可见地弹回去，用户以为没点上。
     local sc = win:Find("StripChk")
-    if sc then sc.Checked = (tonumber(st and st.strip_punct or 0) or 0) == 1 end
+    if sc then
+        local actual = (tonumber(st and st.strip_punct or 0) or 0) == 1
+        pending_clear("strip_punct", actual)
+        local show = pending_get("strip_punct")
+        if show == nil then show = actual end
+        sc.Checked = show
+    end
 
     local t = read_task()
     local tl = win:Find("TaskLbl")
@@ -1464,8 +1525,14 @@ local function refresh()
                 txt, css = "✗ " .. msg, "color:#F09595;"
             elseif t.state == "preview" then
                 txt, css = "→ " .. msg, "color:#FAC775;"
-            else
+            elseif t.state == "ok" then
                 txt, css = "✓ " .. msg, "color:#C0DD97;"
+            else
+                -- ★ 未知状态不能按"成功"显示：task.json 的 state 只有
+                --   running/ok/error/preview 四种（taskrun.py 的 _pub）。
+                --   出现别的值（文件被截断、版本错配）时显示成绿色对勾，
+                --   用户会以为导出/导回真的成功了。
+                txt, css = "? " .. msg, STYLE.hint
             end
         end
         if tl.Text ~= txt then tl.Text = txt end
@@ -1474,8 +1541,11 @@ local function refresh()
     -- 导回分两步：preview 出来的 2 分钟内，按钮变成「确认导回」
     local ib = win:Find("ImportBtn")
     if ib then
+        -- ★ 有效期跟 taskrun.py 的 PREVIEW_TTL 对齐（600 秒）：
+        --   面板原来按 120 秒判定，2~10 分钟之间回来点"确认导回"，
+        --   按钮已经变回"导回文字"，第一次点击只是重跑一次预览。
         local armed = t and t.state == "preview"
-            and (os.time() - (tonumber(t.t) or 0)) <= 120
+            and (os.time() - (tonumber(t.t) or 0)) <= 600
         local want = armed and "确认导回" or "导回文字"
         if ib.Text ~= want then ib.Text = want end
         ib.StyleSheet = armed and STYLE.accent or STYLE.normal
@@ -1694,14 +1764,9 @@ end
 -- ── 事件 ────────────────────────────────────────────────────────────────
 function win.On.StartBtn.Clicked(ev)
     -- 已经在跑就别再起一个：以前连点两下会起两个守护进程抢着写转录
-    local st = read_status()
-    if st then
-        local age = os.time() - (tonumber(st.t) or 0)
-        local sec = tonumber(st.check_sec) or 10
-        if (tonumber(st.running) or 0) == 1 and age <= math.max(6, sec * 3) then
-            hint("守护进程已在运行", 10)
-            return
-        end
+    if is_live(read_status()) then
+        hint("守护进程已在运行", 10)
+        return
     end
     if file_exists(STOPF) then os.remove(STOPF) end
     doneCloseAt, lastDoneT = nil, 0
@@ -1725,11 +1790,23 @@ function win.On.StartBtn.Clicked(ev)
 end
 
 function win.On.StopBtn.Clicked(ev)
+    -- ★ 守护没在跑时不要落 STOP 文件：写了也没人消费，反而会挡住下一次
+    --   启动（启动虽然会删它，但中途关窗就会留一个闩）。这里只说实话。
+    if not is_live(read_status()) then
+        hint("守护没在运行，不需要停止", 10)
+        refresh()
+        return
+    end
     touch(STOPF)
     hint("已请求停止")
 end
 
 function win.On.CheckBtn.Clicked(ev)
+    if not is_live(read_status()) then
+        hint("守护没在运行，先点「启动」", 10)
+        refresh()
+        return
+    end
     touch(CHECKF)
     hint("已请求立即检查")
 end
@@ -1778,6 +1855,13 @@ function win.On.WatchBtn.Clicked(ev)
     end
     if v:find('[/:*?"<>|]') or v:find("\\", 1, true) then
         hint('文件夹名不能含 / : * ? " < > | 或反斜杠', 10)
+        return
+    end
+    -- ★ 长度上限要跟守护一致（daemon.py 的 _apply_ui_toggle）：守护会拒收
+    --   超过 64 字的文件夹名。面板不拦的话，用户填了超长名字，
+    --   面板显示"已改为 xxx"、守护却根本没改 —— 显示的不是实际生效的值。
+    if #v > 64 then
+        hint("文件夹名不能超过 64 个字", 10)
         return
     end
     if not write_flag("watch_folder.set", v) then
@@ -1923,10 +2007,20 @@ local function bind_enum_button(id, flag, key, label)
 end
 
 -- ── 开机自启 ────────────────────────────────────────────────────────────
+-- ★ 这里以前是 """路径""" 的写法，开机必弹 800A0401「语句未结束」。
+--   VBScript 的字符串里想表示一个引号要写两个，于是
+--     """A"" -X utf8 """B"""
+--   在第三组引号处把字符串提前闭合（前两个是转义引号、第三个才是结尾），
+--   后面的 B 掉进代码区，整行语法崩。
+--   改用 Chr(34) 拼引号：路径放在普通字符串里，永远不会出现连续三个引号。
+local function vbs_quoted(p)
+    return 'Chr(34) & "' .. p .. '" & Chr(34)'
+end
+
 local function make_vbs()
     if not PY or not DAEMON_PY then return nil end
-    return 'CreateObject("WScript.Shell").Run """' .. PY ..
-        '"" -X utf8 """' .. DAEMON_PY .. '""", 0, False' .. "\r\n"
+    return 'CreateObject("WScript.Shell").Run ' .. vbs_quoted(PY) ..
+        ' & " -X utf8 " & ' .. vbs_quoted(DAEMON_PY) .. ', 0, False' .. "\r\n"
 end
 
 function win.On.AutoChk.Clicked(ev)

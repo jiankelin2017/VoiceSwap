@@ -82,9 +82,14 @@ EMBED_MIRRORS = [
 GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 # 推理引擎需要的第三方包（torch 单独按 GPU/CPU 通道装）
+# ★ jieba 是转录分词用的：Resolve 的转录面板按【词】搜索，切成单字就得
+#   输入「晚 上」才能搜到「晚上」。以前 jieba 没写进这个清单，装好的机器
+#   上永远退成单字切分（transcription.py:_cut_cjk 的退路），
+#   专有名词还会被切碎 —— 整个按词搜索的能力等于没有。
 RUNTIME_PKGS = [
     "numpy", "soundfile", "imageio-ffmpeg",
     "transformers", "safetensors", "silero-vad",
+    "jieba",
 ]
 # torch 通道：先 GPU（cu126 对 525+ 驱动兼容面最广），失败退 CPU
 TORCH_CPU = "https://download.pytorch.org/whl/cpu"
@@ -280,7 +285,7 @@ def deploy(base, alias):
                 continue
             shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst, fn))
             copied += 1
-    # jieba 的分词词典（transcription.py:195 读 core\userdict.txt）：
+    # jieba 的分词词典（transcription.py:_userdict_words 读 core\userdict.txt）：
     # 缺了专有名词会被切碎（"金铲铲" → "金铲"+"铲"）。
     # 用户自己改过就别覆盖，只在缺失时补一份默认的。
     ud_src = os.path.join(src, "core", "userdict.txt")
@@ -582,7 +587,7 @@ def deploy_runtime(runtime, with_torch=True):
         return "推理依赖安装失败（退出码 %s）" % rc
 
     ok, _ = _probe(py, "import torch,transformers,silero_vad,numpy,soundfile,"
-                       "imageio_ffmpeg;print('ok')", timeout=300)
+                       "imageio_ffmpeg,jieba;print('ok')", timeout=300)
     if not ok:
         return "依赖装完但导入校验不通过（缺包或版本冲突）"
     log("      导入校验通过")
@@ -640,14 +645,33 @@ def install_autostart(base, alias):
                            r"Microsoft\Windows\Start Menu\Programs\Startup")
     if not os.path.isdir(startup):
         return False
-    py = find_python(base)
+    # ★ 一律走 alias（纯 ASCII 入口）：开机自启是 WScript 拉起来的，
+    #   走 Windows 的 ANSI 通道，中文路径会被拆成乱码、命令找不到文件。
+    #   以前这里找的是 base：非 ASCII 安装目录下 find_python 返回中文路径，
+    #   再用 encoding="ascii" 写文件直接抛 UnicodeEncodeError ——
+    #   自启根本装不上，安装器还在最后一步崩掉。
+    py = find_python(alias)
     daemon = os.path.join(alias, "c", "daemon.py")
     if not py or not os.path.isfile(daemon):
         return False
-    vbs = ('CreateObject("WScript.Shell").Run """%s"" -X utf8 """%s""", 0, False\r\n'
-           % (py, daemon))
-    with open(os.path.join(startup, "VoiceSwapDaemon.vbs"), "w", encoding="ascii") as f:
-        f.write(vbs)
+    # ★ 引号用 Chr(34) 拼，不要写 """路径"""。
+    #   VBScript 字符串里想放一个引号要写两个，"""A"" ... """B""" 这种写法会在
+    #   第三组引号处提前闭合（前两个是转义、第三个才是结尾），B 掉进代码区，
+    #   开机就弹 800A0401「语句未结束」。路径放在普通字符串里最省心。
+    q = lambda p: 'Chr(34) & "' + p + '" & Chr(34)'
+    vbs = ('CreateObject("WScript.Shell").Run ' + q(py)
+           + ' & " -X utf8 " & ' + q(daemon) + ', 0, False\r\n')
+    try:
+        # newline=""：Windows 文本模式默认把 \n 再翻成 \r\n，
+        #   串里已经是 \r\n 的话就会写成 \r\r\n。
+        with open(os.path.join(startup, "VoiceSwapDaemon.vbs"), "w",
+                  encoding="ascii", newline="") as f:
+            f.write(vbs)
+    except UnicodeEncodeError:
+        # 理论上走不到（路径都经 alias 变成 ASCII 了）：真出现就明说，别崩
+        log("  !! 自启脚本里还有非 ASCII 字符，写不了"
+            "（安装目录路径得是纯 ASCII，或 ASCII 联接建失败）")
+        return False
     return True
 
 

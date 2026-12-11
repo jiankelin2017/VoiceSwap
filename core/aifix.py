@@ -569,8 +569,13 @@ def run(args):
 
     print()
     import srt_roundtrip as RT
-    doc, rep = RT.import_srt(out_srt, out_srt + ".speakers.json", None,
-                             out_srt[:-4] + ".doc.json")
+    try:
+        doc, rep = RT.import_srt(out_srt, out_srt + ".speakers.json", None,
+                                 out_srt[:-4] + ".doc.json")
+    except ValueError as e:
+        # ★ 时间码对不上这类问题要给人话，不要一屏 traceback
+        print("没写回 Resolve：%s" % e)
+        return 1
     print("SRT %d 条 / 伴生 %d 段 / 条数一致 %s" % (rep["cues"], rep["side"],
                                                 rep["same_count"]))
     ok = RT.apply_to_resolve(doc, media, rep["fps"], refresh_state=True)
@@ -694,10 +699,12 @@ def _note(plain, name="", n=0):
         return (head + "\n"
                 "# 这份是给AI 看的清单，下面每行是一段字幕（没有编号）。\n"
                 "# 一行一段：不许合并、不许拆分，行数必须和下面完全一样。\n"
+                "# 根据前后文校正错别字\n"
                 "# 只改文字；改完把全文存回本文件（UTF-8）。")
     return (head + "\n"
             "# 这份是给AI 看的清单，下面每行是「编号|文字」。\n"
             "# 只改竖线后面的字；编号、行数、顺序一律不动；不要合并、不要拆分。\n"
+            "# 根据前后文校正错别字\n"
             "# 改完把全文存回本文件（UTF-8）。")
 
 
@@ -721,7 +728,12 @@ _PUNCT_CHARS = "，。？！、；：…—,.?!;:"
 
 
 # 只由这些字符组成的段 = 静音/占位标记，不能去标点（去了就成空行）
-_MARK_ONLY = "()（）[]【】{}…⋯.。,，、 \t　-—~～"
+# ★ 把"去掉标点后会变成空串"的那些标点也算进来：
+#   以前 "！？；：" 不在里面，"！" 这种整段只有一句感叹号的字幕
+#   会被去标点清成空串 → parse_srt 把空文本的条目整条丢掉 →
+#   条数对不上 → 整份写回被拒（错误信息还指不到真因）。
+#   和静音标记 "(...)" 一样处理：只由标点组成的段原样留着。
+_MARK_ONLY = "()（）[]【】{}…⋯.。,，、！？；：!?;: \t　-—~～"
 
 
 def _only_marks(t):
@@ -817,14 +829,25 @@ def rebuild_from_list(srt_path, txt_path, strip=False, max_ratio=0.5):
 
     got = dict(rows)
     want = [c["idx"] for c in cues]
+    want_set = set(want)
     lack = [i for i in want if i not in got]
-    extra = [i for i in got if i not in want]
-    if lack or extra:
+    extra = [i for i in got if i not in want_set]
+    # ★ 编号重复也要拦：dict(rows) 会把重复的编号压成一个，于是
+    #   "编号集合相同、但行数不同"的情况能混过条数闸 ——
+    #   用户复制一行改字（想新增一条），实际是把原条覆盖了，
+    #   而"清单 7 行 / 字幕 6 条"这条提示永远打不出来。
+    counts = {}
+    for idx, _t in rows:
+        counts[idx] = counts.get(idx, 0) + 1
+    dup = sorted(i for i, c in counts.items() if c > 1)
+    if lack or extra or dup or len(rows) != len(cues):
         msg = "条数对不上：字幕 %d 条，清单 %d 行" % (len(cues), len(rows))
         if lack:
             msg += "；缺 %s" % "、".join(str(i) for i in lack[:12])
         if extra:
             msg += "；多 %s" % "、".join(str(i) for i in extra[:12])
+        if dup:
+            msg += "；编号重复 %s" % "、".join(str(i) for i in dup[:12])
         raise ValueError(msg)
 
     fixed, bad = {}, []
@@ -902,7 +925,10 @@ def list_path(media_name, content=None):
             d = os.path.dirname(p)
             if d and os.path.isdir(d) and os.access(d, os.W_OK):
                 out_dir = d
-    except Exception:
+    except (Exception, SystemExit):
+        # ★ 连不上 Resolve 时 media_file 里的 _connect() 抛 SystemExit，
+        #   只接 Exception 接不住 —— 它会一路穿到面板任务里，
+        #   任务就没了、状态永远停在"运行中"。
         pass
     if not out_dir:
         out_dir = SRT_DIR
@@ -933,6 +959,82 @@ def list_path(media_name, content=None):
         if not os.path.exists(p):
             return p
     return os.path.join(out_dir, "%s(%d).txt" % (base, k))
+
+
+def _list_dir(media_name):
+    """清单所在目录：视频同目录（不可写就退回 output\字幕）。"""
+    base = os.path.splitext(os.path.basename(media_name or ""))[0] or "清单"
+    out_dir = ""
+    try:
+        import srt_roundtrip as RT
+        p = RT.media_file(media_name)
+        if p:
+            d = os.path.dirname(p)
+            if d and os.path.isdir(d) and os.access(d, os.W_OK):
+                out_dir = d
+    except (Exception, SystemExit):
+        pass
+    if not out_dir:
+        out_dir = SRT_DIR
+    return base, out_dir
+
+
+def _existing_lists(media_name):
+    """已经存在的清单文件（按修改时间从新到旧）。
+
+    ★ 为什么不能拿 list_path() 代替：它的语义是"找下一个【可写】的文件名"，
+      content=None 时**必然**返回一个还不存在的路径。用它去找"用户改过的那份"
+      永远找不到 —— 于是第 2 步（把改好的字写回 Resolve）永远走不到，
+      每次都判成"没改过"、重新导出并另起一个 (1).txt。
+    """
+    base, out_dir = _list_dir(media_name)
+    out = []
+    # ★ 扫描目录，不要按 1、2、3 顺推。
+    #   顺推遇到缺号就停：a.txt + a(2).txt（没有 a(1).txt）会把 a(2).txt
+    #   漏掉 —— 用户改过的正好是 a(2).txt 时，回填这一步永远走不到。
+    #   只认死两种名字：base.txt 和 base(k).txt。
+    #   用过的清单改名成 _base.已用HHMM.txt，形态对不上，不会被误认。
+    try:
+        names = os.listdir(out_dir)
+    except OSError:
+        names = []
+    pat = re.compile(r"^%s\((\d+)\)\.txt$" % re.escape(base))
+    for nm in names:
+        if nm == base + ".txt" or pat.match(nm):
+            p = os.path.join(out_dir, nm)
+            if os.path.isfile(p):
+                out.append(p)
+    try:
+        out.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+    except OSError:
+        pass
+    return out
+
+
+def _pick_edited(name, clean):
+    """挑出"用户改过的那份"清单 → (用的那份, 跳过的其它份)。
+
+    ★ 判定按【修改时间】从新到旧：改过的文件 mtime 一定是最新的，
+      所以第一份"内容与本次导出不同"的就是用户动过的那份。
+    ★ 为什么要把跳过的也返回：目录里同时存在多份改过的清单时，
+      默默拿一份旧的去写 Resolve，出来的文字会让人以为程序改坏了。
+      列出来让人看见，比猜对重要。
+    """
+    txt, others = "", []
+    clean_body = _strip_notes(clean).strip()
+    for p in _existing_lists(name):
+        try:
+            r = _read_text(p)
+        except OSError:
+            continue
+        body = _strip_notes(r).strip()
+        if not body or body == clean_body:
+            continue                      # 没改过 = 和本次导出内容一样
+        if txt:
+            others.append(p)
+        else:
+            txt = p
+    return txt, others
 
 
 def _print_step1(txt, segs, name, plain, copied):
@@ -1037,8 +1139,13 @@ def _apply_from_txt(txt, segs, fps, name, args, cfg, strip):
             print("已取消，Resolve 里没动。改好的文件留着：%s" % out_srt)
             return 0
 
-    doc, rep = RT.import_srt(out_srt, out_srt + ".speakers.json", None,
-                             out_srt[:-4] + ".doc.json")
+    try:
+        doc, rep = RT.import_srt(out_srt, out_srt + ".speakers.json", None,
+                                 out_srt[:-4] + ".doc.json")
+    except ValueError as e:
+        # ★ 时间码对不上这类问题要给人话，不要一屏 traceback
+        print("没写回 Resolve：%s" % e)
+        return 1
     print("SRT %d 条 / 伴生 %d 段 / 条数一致 %s"
           % (rep["cues"], rep["side"], rep["same_count"]))
     ok = RT.apply_to_resolve(doc, name, rep["fps"], refresh_state=True)
@@ -1071,11 +1178,16 @@ def manual(args):
         plain = not bool(cfg.get("manual_numbering", True))
     strip = _proj_strip()
     clean = build_list(segs, name, plain=plain, strip=strip)
-    txt = list_path(name)
-    raw = _read_text(txt) if os.path.exists(txt) else ""
+    # ★ 找"用户改过的那份清单"：按修改时间从新到旧，取第一份内容与本次
+    #   导出不同、且非空的。内容与 clean 相同 = 没改过 = 重新导出。
+    txt, others = _pick_edited(name, clean)
+    if others:
+        print("另外还有 %d 份改过的清单，本次用最近改动的这份：" % len(others))
+        print("  用：%s" % txt)
+        for p in others:
+            print("  跳过：%s" % p)
     # 比较时去掉 # 说明行：原样没改就重新导出，改过就走回填
-    if (args.force_export or not _strip_notes(raw).strip()
-            or _strip_notes(raw).strip() == _strip_notes(clean).strip()):
+    if args.force_export or not txt:
         txt = list_path(name, clean)
         with io.open(txt, "w", encoding="utf-8", newline="\r\n") as f:
             f.write(clean)

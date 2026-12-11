@@ -37,3 +37,7 @@ desktop.ini
 # 备份与临时文件
 *.bak.json
 *.tmp
+
+# 验证脚本的中间产物（可重新生成，别进 git）
+tools/*.json
+tools/ours_out/

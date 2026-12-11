@@ -27,6 +27,13 @@ class Backend:
     name = "base"
     label = "未命名"
 
+    def __init__(self, model=None, log=print):
+        # ★ 最近一次识别的诊断信息。引擎把"失败了几段、首个错误是什么"
+        #   算好了放在 stats 里，必须传出去：以前 transcribe() 只返回 blocks，
+        #   守护看不到 stats，于是"所有片段都抛异常"被当成"这段没声音"，
+        #   写进状态文件后【永远不再重试】—— 一次 CUDA OOM 就够。
+        self.last_stats = {}
+
     def available(self):
         """当前环境能不能用。"""
         return False
@@ -57,6 +64,7 @@ class LocalQwenBackend(Backend):
         self.model = model or None
         self.log = log
         self._engine = None
+        self.last_stats = {}
 
     def available(self):
         try:
@@ -77,7 +85,8 @@ class LocalQwenBackend(Backend):
             self.log("模型就绪（%.1f 秒）" % (time.time() - t0))
         return self._engine
 
-    def transcribe(self, media_path, chars=12, log=print, progress=None, stage=None):
+    def transcribe(self, media_path, chars=12, log=print, progress=None,
+                   stage=None, need_words=False):
         # ★ 首次加载模型要 10~25 秒（含 CUDA 上下文初始化），这段时间以前
         #   界面完全没反应。先报一声，别让人以为卡死了。
         if self._engine is None and stage:
@@ -87,11 +96,20 @@ class LocalQwenBackend(Backend):
                 pass
         eng = self._engine_or_load()
         t0 = time.time()
-        blocks, _stats = eng.run(media_path, lang="Chinese", max_chars=chars,
-                                 strip_all_punct=False, trim_punct=False,
-                                 min_dur=0.04, split_pause=False,
-                                 progress=progress, stage=stage)
+        blocks, stats = eng.run(media_path, lang="Chinese", max_chars=chars,
+                                strip_all_punct=False, trim_punct=False,
+                                min_dur=0.04, split_pause=False,
+                                progress=progress, stage=stage,
+                                need_words=need_words)
+        # ★ 诊断信息必须往外传：守护要靠 stats["failed"] 区分
+        #   "这段没声音"和"所有片段都识别失败"。丢掉它，后一种情况
+        #   会被永久记成"无语音"，那条素材就再也试不了了。
+        self.last_stats = stats or {}
         log("识别完成：%d 条，%.1f 秒" % (len(blocks), time.time() - t0))
+        if self.last_stats.get("failed"):
+            log("⚠ %s 段识别失败，首个错误：%s"
+                % (self.last_stats.get("failed"),
+                   str(self.last_stats.get("first_error") or "")[:160]))
         return blocks
 
     def unload(self, log=print):
@@ -124,6 +142,14 @@ class NativeBackend(Backend):
 
     name = "native-resolve"
     label = "Resolve 原生（待开放）"
+
+    def __init__(self, model=None, log=print):
+        # 以前这个类没有 __init__，backends.get() 带着 model/log 两个参数
+        # 构造它会直接 TypeError（参数对不上），守护只能靠"后端初始化失败"
+        # 兜底回落到本地模型 —— 配置里明明写的是 native-resolve。
+        self.model = model or None
+        self.log = log
+        self.last_stats = {}
 
     def available(self):
         return False
