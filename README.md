@@ -20,7 +20,8 @@ VoiceSwap **不替换引擎**（Resolve 的 ASR 编译在程序里，没有模�
 
 ## 现版本怎么分工
 
-- **识别**：本地 Qwen3-ASR-0.6B + 强制对齐模型，显存占用约 3–4 GB，空闲后自动释放。
+- **识别**：本地 Qwen3-ASR（默认 0.6B，可换 1.7B）+ 强制对齐模型，显存约 3.2 GB（0.6B）/
+  5 GB（1.7B），空闲后自动释放。换模型见下文。
 - **写入**：Resolve 官方脚本 API，不注入进程、不改工程数据库。
 - **结构归官方，文字归我们**：段边界、说话人标签、逐词时间沿用官方结果；我们只替换文字，所以词级高亮和说话人标签都是真的。代价是官方错字会先闪现一会儿，直到替换完成。
 
@@ -63,6 +64,14 @@ python core\textfix.py --list-groups
 python core\textfix.py --groups 医药 --text "生麦盐"
 ```
 
+不想手改 JSON 就用控制命令（会直接写 `config.json`）：
+
+```bat
+vsctl.cmd dictgroups              查看分组开关
+vsctl.cmd dictgroups 医药          只启用 默认 + 医药
+vsctl.cmd dictgroups all          全部启用
+```
+
 自带四个分组：`默认`（通用）、`医药`（示例/中药/诊疗）、`政务`、`素材特例`（只对某一支片子成立，做完记得关）。
 
 > 只加**本机模型**的错法。VoiceSwap 写回的是 Qwen 的文字，官方 ASR 的错字（零下身、毒尘汤）
@@ -76,7 +85,9 @@ python core\textfix.py --groups 医药 --text "生麦盐"
 
 ## 安装与环境
 
-- Windows 10/11；DaVinci Resolve **Studio 21.1.2 以上**（写入转录需要 Studio）；NVIDIA 显卡，显存 ≥ 4 GB；磁盘约 6 GB（运行时 2–3 GB + 模型约 3.2 GB）。
+- Windows 10/11；DaVinci Resolve **Studio 21.1.2 以上**（写入转录需要 Studio）；NVIDIA 显卡，
+  显存 ≥ 4 GB（用 1.7B 建议 ≥ 6 GB）；磁盘约 6 GB（仅 0.6B）或 10 GB（含 1.7B）——
+  运行时 2–3 GB + 模型 3.2 / 7.1 GB。
 - 从源码安装：在仓库根目录运行 `installer\install.bat`，或打包后安装：`cd installer && build.bat` 生成免安装 zip / Inno Setup exe。
 - 安装器自动部署 Python 3.12.9 + torch（按显卡算力选 cu130 / cu126，失败回落 CPU），下载模型（ModelScope → hf-mirror → HuggingFace，支持断点续传），并安装开机自启和 Resolve 菜单面板。默认安装目录 `D:\VoiceSwap`，路径需为纯 ASCII。
 - 卸载：设置 → 应用 → VoiceSwap → 卸载；模型默认保留，方便重装。

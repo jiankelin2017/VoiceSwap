@@ -21,10 +21,8 @@ import sys
 import json
 import math
 import time
-import threading
 import subprocess
 import unicodedata
-import queue
 import tempfile
 import uuid
 from pathlib import Path
@@ -387,7 +385,6 @@ def _find_ffmpeg():
 def extract_audio(path, sr=16000):
     """从视频/音频提取单声道 16k 波形"""
     import soundfile as sf
-    import numpy as np
 
     ext = Path(path).suffix.lower()
     if ext in VIDEO_EXT or ext not in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"}:
@@ -1805,7 +1802,6 @@ def split_at_long_pauses(blocks, words, seg_start, limit, max_chars=0):
     for st, en, text in blocks:
         a = done / total_chars
         done += len(text)
-        b = done / total_chars
         inner = [g for g in gaps if st < g[0] and g[1] < en]
         if not inner or len(text) < 4:
             out.append((st, en, text))
@@ -2611,7 +2607,6 @@ class Engine:
             remove_gaps=False, trim_punct=False, strip_all_punct=False,
             progress=None, min_dur=0.04, split_pause=0.0, stage=None,
             need_words=False):
-        import torch
 
         # ★ stage(msg)：阶段回调。音频提取（几十秒）和 VAD（几十秒）这两段
         #   以前完全没有输出，界面只能干等 —— 47 分钟的素材前 90 秒像卡死。

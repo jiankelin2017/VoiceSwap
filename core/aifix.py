@@ -283,10 +283,6 @@ def mock_apply(cues, cfg):
 
     只为验证「导出 → 校验 → diff → 写回」这条链路，结果别真的用。
     """
-    try:
-        import textfix
-    except Exception:
-        textfix = None
     rules = []
     dp = os.path.join(ROOT, "纠正词典.txt")
     if os.path.exists(dp):

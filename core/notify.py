@@ -37,7 +37,6 @@ Windows 通知中心（Toast）的背景色由系统决定，改不了，做不�
 """
 import os
 import subprocess
-import sys
 import threading
 import time
 

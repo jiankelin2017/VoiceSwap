@@ -136,10 +136,55 @@ def cmd_restart():
     return cmd_start()
 
 
+def cmd_dictgroups():
+    """查看 / 切换纠正词典的启用分组。
+
+        python vsctl.py dictgroups            列出分组与开关状态
+        python vsctl.py dictgroups 医药,政务     只启用「默认 + 医药 + 政务」
+        python vsctl.py dictgroups all        全部启用（写空列表）
+    """
+    import io
+    import json
+
+    sys.path.insert(0, CORE)
+    try:
+        import textfix
+    except Exception as e:
+        print("读不到 textfix：%s: %s" % (type(e).__name__, e))
+        return 1
+
+    cfg_path = os.path.join(ROOT, "config.json")
+    try:
+        with io.open(cfg_path, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError) as e:
+        print("读不到配置 %s：%s" % (cfg_path, e))
+        return 1
+
+    arg = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+    if arg:
+        picked = [] if arg.lower() in ("all", "全部", "*") else \
+            [g.strip() for g in arg.replace("，", ",").split(",") if g.strip()]
+        cfg["dict_groups"] = picked
+        with io.open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+        print("已设为：%s" % ("全部启用" if not picked else "默认 + " + "、".join(picked)))
+
+    cur = cfg.get("dict_groups") or []
+    rules = textfix.load(groups=cur)
+    base = textfix.load(groups=None)
+    print("词典：%s" % rules.path)
+    for g in base.groups:
+        on = (rules.enabled is None) or (g in rules.enabled)
+        print("  [%s] %s" % (g, "启用" if on else "关闭"))
+    print("生效规则 %d 条（切换后守护下一轮会按新分组重写已有素材）" % len(rules))
+    return 0
+
+
 def main():
     cmd = (sys.argv[1] if len(sys.argv) > 1 else "status").strip().lower()
     return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
-            "restart": cmd_restart}.get(cmd, cmd_status)()
+            "restart": cmd_restart, "dictgroups": cmd_dictgroups}.get(cmd, cmd_status)()
 
 
 if __name__ == "__main__":

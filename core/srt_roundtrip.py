@@ -42,7 +42,7 @@ if HERE not in sys.path:
 
 from chain_align import is_placeholder, remap_words, s2tc  # noqa: E402
 import transcription as TR  # noqa: E402
-from transcription import fmt_tc, parse_srt, tc_to_frame  # noqa: E402
+from transcription import parse_srt, tc_to_frame  # noqa: E402
 
 DEFAULT_FPS = 29.97
 SRT_DIR = os.path.join(ROOT, "output", "字幕")   # 往返用的 srt 都放这里，别和交付版混
@@ -372,7 +372,6 @@ def apply_to_resolve(doc, clip_name, fps=0, refresh_state=True):
       原始 ASR 结果。这里写完就把**回读到的**指纹写进同一份状态文件，
       守护下一轮看到"已替换"就什么都不做。
     """
-    import resolve_io
     import transcription as TR
     import statefile
 

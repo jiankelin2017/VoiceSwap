@@ -29,7 +29,6 @@ ROOT = os.path.dirname(HERE)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-import resolve_io  # noqa: E402
 import transcription as TR  # noqa: E402
 
 BASE = os.path.join(ROOT, "state", "format_baseline.json")
