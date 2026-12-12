@@ -42,9 +42,6 @@ def check(payload):
         for fn in sorted(os.listdir(src_dir)):
             if not fn.endswith(".py"):
                 continue
-            # 研究用脚本：build.bat 故意把它们剔出包外，不算"缺失"
-            if (sub, fn) in (("core", "dbcanary.py"), ("scripts", "canary.py")):
-                continue
             src = os.path.join(src_dir, fn)
             dst = os.path.join(dst_dir, fn)
             if not os.path.exists(dst):
@@ -77,12 +74,6 @@ def check(payload):
                             "（没有 jieba 时专有名词会被切碎）")
     else:
         problems.append("payload/core/transcription.py 不存在")
-
-    # ③ 研究用脚本不该进包
-    for bad in (os.path.join(payload, "core", "dbcanary.py"),
-                os.path.join(payload, "scripts", "canary.py")):
-        if os.path.exists(bad):
-            problems.append("研究用脚本不该进包：%s" % bad)
 
     return problems
 

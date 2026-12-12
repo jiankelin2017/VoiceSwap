@@ -93,7 +93,8 @@ def guess_fps(segs, dur):
 
 def load_official(path):
     """官方转录 → {language, segments, dur}。"""
-    d = json.load(io.open(path, encoding="utf-8"))
+    with io.open(path, encoding="utf-8") as f:
+        d = json.load(f)
     return d.get("language") or "zh-CN", d["segments"]
 
 
@@ -105,7 +106,8 @@ def load_our_segs(path):
     words 是引擎的逐字时间 [[字, 相对起, 相对止], ...]，部分段为空
     （对齐器只对长片段跑），空的就退回段内均分。
     """
-    d = json.load(io.open(path, encoding="utf-8"))
+    with io.open(path, encoding="utf-8") as f:
+        d = json.load(f)
     out, dur = [], 0.0
     raw = d.get("segs") if isinstance(d, dict) else d
     dur = float(d.get("dur") or 0) if isinstance(d, dict) else 0.0
@@ -1016,7 +1018,7 @@ def _punct_to_tail(words, fps):
       切出「？一」「，并」「，是吧」这类以标点开头的词。Resolve 面板
       「从音频创建字幕」遇到这种词会中断当前段、直接跳到下一段 —— 实测
       T2 段 00 后面 44 字、段 06 后面 97 字被整段吞掉，还重复输出一次
-      「？一」「吧？所以」。见 docs/进度与路线.md 1.3.5.0。
+      「？一」「吧？所以」。回归见 `tests/test_punct_tail.py`。
 
     词中间的标点（"吧？所以"）也一并切开，标点跟在前半截后面 ——
     这样每个词里最多只有末尾一个标点，不会出现在词首。
@@ -1559,8 +1561,10 @@ def main():
 
     doc = {"language": lang, "segments": new_segs}
     out_json = a.out_prefix + "_doc.json"
-    json.dump(doc, io.open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    io.open(a.out_prefix + "_report.txt", "w", encoding="utf-8").write("\n".join(report))
+    with io.open(out_json, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=1)
+    with io.open(a.out_prefix + "_report.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(report))
     print("\n已写出 %s" % out_json)
     return 0 if not errs else 1
 

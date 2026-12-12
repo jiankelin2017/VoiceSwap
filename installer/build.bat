@@ -42,11 +42,6 @@ copy /y "..\core\*.ps1" "payload\core\" >nul
 copy /y "..\core\*.txt" "payload\core\" >nul
 copy /y "..\scripts\*.py" "payload\scripts\" >nul
 copy /y "..\scripts\*.bat" "payload\scripts\" >nul
-rem canary / dbcanary are research tools for reverse engineering Project.db.
-rem The product has not shipped them since 1.2.7, so they stay out of the
-rem package (the deployed directory does not have them either).
-del /q "payload\core\dbcanary.py" 2>nul
-del /q "payload\scripts\canary.py" 2>nul
 copy /y "..\ui\VoiceSwap.lua" "payload\" >nul
 copy /y "..\run.cmd" "payload\" >nul
 copy /y "..\vsctl.cmd" "payload\" >nul

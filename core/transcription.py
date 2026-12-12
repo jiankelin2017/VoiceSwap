@@ -375,25 +375,31 @@ def _tokens_with_times(sf, ef, text):
     return out
 
 
-def build_doc(cues, fps, gap=0.55, max_chars=28, language="zh-CN", tokenize=True,
-              strip_punct=False):
+# Resolve 会合并「段间空隙 < 1 秒」的相邻转录段。实测（同一份 doc 写两段）：
+#   间隙 0 / 3 / 6 / 15 帧（0–0.5 秒）→ 读回 1 段（被合并）
+#   间隙 30 / 60 帧（1–2 秒）      → 读回两段 + Resolve 自己补的 "(...)"
+# 而且 1 帧 / 0.5 秒的显式 "(...)" 分隔段也拦不住合并，只有 ≥1 秒的真空隙才行。
+# 对照：同一段 30 秒素材，Resolve 自己的官方转录也是 1 段 —— 连续讲话就是这个粒度。
+# 所以切段阈值必须 ≥ 1 秒：小于 1 秒写出去的边界一定被抹掉，只会让
+# 「写入 N 段」的日志骗人（实测文件夹模式 22 段 → 读回 1 段）。
+RESOLVE_SEG_GAP_SEC = 1.0
+
+
+def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN",
+              tokenize=True, strip_punct=False):
     """[(起始帧, 结束帧, 文本)] → SetTranscription 要的 dict。
 
-    ★ 断句不能只靠标点：这个项目常用「去标点=全部」，只按标点切会得到
-      "一整段几百个词"的巨型 segment。所以三条规则任一命中就换段：
-      停顿 ≥ gap / 当前段字数 ≥ max_chars / 以句末标点结尾。
+    ★ 换段只按「停顿 ≥ gap（默认 1 秒）」一条规则。
+      max_chars / 句末标点切出来的边界是首尾相接的（间隙 0），Resolve 一定
+      合并回去，写了等于没写。段内的字怎么分行交给 SRT（按字数打包）。
+      max_chars 保留在签名里只为兼容老调用，不再参与换段。
     """
     groups, cur = [], []
     for sf, ef, text in cues:
-        if cur:
-            cur_len = sum(len(x[2]) for x in cur)
-            if (sf - cur[-1][1]) / fps >= gap or cur_len >= max_chars:
-                groups.append(cur)
-                cur = []
-        cur.append((sf, ef, text))
-        if text and text[-1] in SENT_END:
+        if cur and (sf - cur[-1][1]) / fps >= gap:
             groups.append(cur)
             cur = []
+        cur.append((sf, ef, text))
     if cur:
         groups.append(cur)
 

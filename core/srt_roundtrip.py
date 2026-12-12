@@ -236,11 +236,13 @@ def export_doc(doc, srt_path, fps=DEFAULT_FPS, source=""):
                      "speaker": s.get("speaker") or "",
                      "placeholder": is_placeholder(text),
                      "words": s.get("words") or []})
-    io.open(srt_path, "w", encoding="utf-8", newline="\r\n").write("\n".join(lines))
+    with io.open(srt_path, "w", encoding="utf-8", newline="\r\n") as f:
+        f.write("\n".join(lines))
     sidecar = srt_path + ".speakers.json"
-    json.dump({"language": doc.get("language") or "zh-CN", "fps": fps,
-               "source": source, "segments": side},
-              io.open(sidecar, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with io.open(sidecar, "w", encoding="utf-8") as f:
+        json.dump({"language": doc.get("language") or "zh-CN", "fps": fps,
+                   "source": source, "segments": side}, f,
+                  ensure_ascii=False, indent=1)
     return srt_path, sidecar, len(segs)
 
 
@@ -264,7 +266,8 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
     """srt（+ 伴生）→ doc。返回 (doc, 报告 dict)。"""
     side = None
     if sidecar_path and os.path.exists(sidecar_path):
-        side = json.load(io.open(sidecar_path, encoding="utf-8"))
+        with io.open(sidecar_path, encoding="utf-8") as f:
+            side = json.load(f)
         fps = fps or side.get("fps") or DEFAULT_FPS
     fps = fps or DEFAULT_FPS
 
@@ -331,8 +334,8 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
     report = {"cues": len(cues), "side": len(side_segs), "same_count": same_count,
               "fps": fps, "no_speaker": no_speaker}
     if out_path:
-        json.dump(doc, io.open(out_path, "w", encoding="utf-8"),
-                  ensure_ascii=False, indent=1)
+        with io.open(out_path, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
     return doc, report
 
 
@@ -513,7 +516,8 @@ def main():
 
     if a.cmd == "export":
         if a.doc:
-            doc = json.load(io.open(a.doc, encoding="utf-8"))
+            with io.open(a.doc, encoding="utf-8") as f:
+                doc = json.load(f)
             if not a.srt:
                 raise SystemExit("用 --doc 时要给 --srt 输出路径。")
             srt, side, n = export_doc(doc, a.srt, a.fps or DEFAULT_FPS, a.source)
@@ -579,8 +583,10 @@ def main():
         return 0
 
     if a.cmd == "diff":
-        A = json.load(io.open(a.a, encoding="utf-8"))
-        B = json.load(io.open(a.b, encoding="utf-8"))
+        with io.open(a.a, encoding="utf-8") as f:
+            A = json.load(f)
+        with io.open(a.b, encoding="utf-8") as f:
+            B = json.load(f)
         errs, notes = diff_docs(A, B, a.fps)
         print("时间轴 / 说话人 / 词槽：%s" % ("全部一致 ✓" if not errs else "有差异 ✗"))
         for x in errs:

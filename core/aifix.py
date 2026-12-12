@@ -119,8 +119,8 @@ def load_cfg():
 def write_cfg_template():
     if os.path.exists(CFG_PATH):
         return False
-    io.open(CFG_PATH, "w", encoding="utf-8").write(
-        json.dumps(DEFAULT_CFG, ensure_ascii=False, indent=1))
+    with io.open(CFG_PATH, "w", encoding="utf-8") as f:
+        f.write(json.dumps(DEFAULT_CFG, ensure_ascii=False, indent=1))
     return True
 
 
@@ -129,10 +129,12 @@ def write_cfg_template():
 def _read_text(path):
     for enc in ("utf-8-sig", "utf-8", "gbk"):
         try:
-            return io.open(path, encoding=enc).read()
+            with io.open(path, encoding=enc) as f:
+                return f.read()
         except (UnicodeDecodeError, LookupError):
             continue
-    return io.open(path, encoding="utf-8", errors="replace").read()
+    with io.open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
 
 
 def parse_raw(path):
@@ -177,8 +179,8 @@ def build_srt(cues, out_path):
     blocks = []
     for c in cues:
         blocks.append("%d\n%s\n%s" % (c["idx"], c["tc"], c["text"]))
-    io.open(out_path, "w", encoding="utf-8", newline="\r\n").write(
-        "\n\n".join(blocks) + "\n")
+    with io.open(out_path, "w", encoding="utf-8", newline="\r\n") as f:
+        f.write("\n\n".join(blocks) + "\n")
     return out_path
 
 
@@ -286,7 +288,9 @@ def mock_apply(cues, cfg):
     rules = []
     dp = os.path.join(ROOT, "纠正词典.txt")
     if os.path.exists(dp):
-        for line in io.open(dp, encoding="utf-8-sig"):
+        with io.open(dp, encoding="utf-8-sig") as f:
+            lines = f.readlines()
+        for line in lines:
             line = line.split("#")[0].strip()
             if not line:
                 continue
@@ -340,8 +344,13 @@ def fix_blocks(blocks, dc=None):
     acfg = load_cfg()
     if not str(acfg.get("api_key") or "").strip():
         return blocks, "跳过（没配 api_key，填 AI校正.json 或设 VOICESWAP_AI_KEY）"
-    if dc and dc.get("strip_punct"):
-        acfg["add_punct"] = False      # 工程既定风格优先，别让模型加标点
+    if dc is not None:
+        # ★ 标点策略跟工程风格走：工程要标点（strip_punct=false）就要求模型
+        #   保留/修正标点，只有工程本身不带标点才让它全删。
+        #   以前只在 strip_punct=true 时强制 False，而 AI校正.json 默认
+        #   add_punct=false，于是「要标点」的工程被模型整批删标点
+        #   （实测 42 条全被删成无标点，转录面板变成一堵字墙）。
+        acfg["add_punct"] = not bool(dc.get("strip_punct"))
 
     # 占位段（"(...)" 之类）不送模型：那是静音标记，改了会破坏结构
     cues = [{"idx": i, "text": str(t)}
@@ -433,7 +442,8 @@ def run(args):
     media = ""
     if os.path.exists(side):
         try:
-            media = (json.load(io.open(side, encoding="utf-8")).get("source") or "")
+            with io.open(side, encoding="utf-8") as f:
+                media = (json.load(f).get("source") or "")
         except Exception:
             media = ""
     if not media:

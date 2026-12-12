@@ -84,7 +84,12 @@ DEFAULT_CFG = {"enabled": True, "check_sec": 10, "chars": 12, "model": "",
                "notify_dedup_sec": 600,
                # 纠正词典：识别完先按「纠正词典.txt」换字再建 doc。
                # 只换字不动时间轴，改词典不用重跑识别。
-               "dict_fix": True}
+               "dict_fix": True,
+               # 标点风格：False = 转录保留标点（只去句号），True = 全部去掉。
+               # 产品默认「保留」（见 README「导出的 SRT 是什么样」）。
+               # 以前这里没有这个键，而各处用 .get("strip_punct", True) 兜底 ——
+               # 配置里万一缺键，代码会去标点、面板却显示「关」，两边不一致。
+               "strip_punct": False}
 
 
 class Stopped(Exception):
@@ -381,6 +386,10 @@ def _pub(cfg, **kw):
     kw.setdefault("placeholder", 0)
     kw.setdefault("refresh_mode", str(cfg.get("refresh_mode") or "page"))
     kw.setdefault("clip_color", str(cfg.get("clip_color") or ""))
+    # 识别模型二选一：面板要把当前选择显示出来
+    kw.setdefault("asr_model", str(cfg.get("asr_model") or "0.6b"))
+    # 批量解码大小：只写状态，不进面板 —— 改了会重建后端（见 sync_backend）
+    kw.setdefault("asr_batch", int(cfg.get("asr_batch") or 4))
     # 模式二 · 原生转录的两个数值项 + 通知开关
     kw.setdefault("chain_settle_rounds", int(cfg.get("chain_settle_rounds") or 2))
     kw.setdefault("chain_timeout_sec", int(float(cfg.get("chain_timeout_sec") or 600)))
@@ -403,6 +412,8 @@ PLACEHOLDER_FLAG = os.path.join(STATE_DIR, "placeholder.set")
 REFRESH_FLAG = os.path.join(STATE_DIR, "refresh_mode.set")
 WATCH_FOLDER_FLAG = os.path.join(STATE_DIR, "watch_folder.set")
 CLIP_COLOR_FLAG = os.path.join(STATE_DIR, "clip_color.set")
+# 识别模型二选一（1.7B 准 / 0.6B 快）—— 面板上的枚举按钮写这个标记文件
+ASR_MODEL_FLAG = os.path.join(STATE_DIR, "asr_model.set")
 # 原生转录的两个数值项 + 通知两个开关（取代旧模式二的三个控件）
 CHAIN_SETTLE_FLAG = os.path.join(STATE_DIR, "chain_settle.set")
 CHAIN_TIMEOUT_FLAG = os.path.join(STATE_DIR, "chain_timeout.set")
@@ -420,13 +431,15 @@ PAUSE_FILE = os.path.join(STATE_DIR, "pause")
 _SIGNALS = (CHECK_FILE, STOP_FILE, STRIP_FLAG, MODE_FOLDER_FLAG, MODE_NATIVE_FLAG,
             PREWRITE_FLAG, PLACEHOLDER_FLAG, REFRESH_FLAG, WATCH_FOLDER_FLAG,
             CLIP_COLOR_FLAG, CHAIN_SETTLE_FLAG, CHAIN_TIMEOUT_FLAG,
-            NOTIFY_TOAST_FLAG, NOTIFY_SOUND_FLAG, AIFIX_FLAG)
+            NOTIFY_TOAST_FLAG, NOTIFY_SOUND_FLAG, AIFIX_FLAG, ASR_MODEL_FLAG)
 # ★ PAUSE_FILE 故意不在这里：面板任务只跑几秒，把它当唤醒信号会让守护
 #   在 pause 期间每 0.5 秒醒一次空转。写入前查一次就够。
 
 # 取值类设置只认白名单里的值（ClipColor 取值见 DaVinciResolveScript.pyi）
 _REFRESH_MODES = ("page", "timeline", "none")
 _CHAIN_SETTLE = ("1", "2", "3", "4")           # 官方转录稳定几轮才算转完
+# 识别模型二选一。1.7B 准但慢、显存 3.9 GB；0.6B 快、显存约 1.4 GB。
+_ASR_MODELS = ("1.7b", "0.6b")
 _CHAIN_TIMEOUT = ("180", "300", "600", "1200")  # 等官方转录的上限（秒）
 _CLIP_COLORS = ("", "Orange", "Apricot", "Yellow", "Lime", "Olive", "Green",
                 "Teal", "Navy", "Blue", "Purple", "Violet", "Pink",
@@ -446,7 +459,8 @@ _UI_VALUES = ((WATCH_FOLDER_FLAG, "watch_folder", "监视文件夹", None),
               (CLIP_COLOR_FLAG, "clip_color", "素材上色", _CLIP_COLORS),
               (REFRESH_FLAG, "refresh_mode", "写完刷新", _REFRESH_MODES),
               (CHAIN_SETTLE_FLAG, "chain_settle_rounds", "稳定判定", _CHAIN_SETTLE),
-              (CHAIN_TIMEOUT_FLAG, "chain_timeout_sec", "等待上限", _CHAIN_TIMEOUT))
+              (CHAIN_TIMEOUT_FLAG, "chain_timeout_sec", "等待上限", _CHAIN_TIMEOUT),
+              (ASR_MODEL_FLAG, "asr_model", "识别模型", _ASR_MODELS))
 
 
 def _read_flag(flag):
@@ -454,7 +468,10 @@ def _read_flag(flag):
     try:
         if not os.path.exists(flag):
             return None
-        with open(flag, "r", encoding="utf-8") as f:
+        # ★ 用 utf-8-sig 读：记事本另存的标记文件带 BOM，
+        #   utf-8 读出来前面会挂一个 \ufeff，取值就被白名单拒了
+        #   （实测：写 "0.6b" 带 BOM → 日志报「忽略认不出的取值」）。
+        with open(flag, "r", encoding="utf-8-sig") as f:
             raw = f.read().strip()
         os.remove(flag)
         return raw
@@ -696,7 +713,47 @@ def _chain_ready(media, mpath, cfg):
     return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
 
 
-def _chain_doc(media, blocks, fps, cfg, words_abs=None):
+def _official_baseline(mpath):
+    """第一次写回时 inject_doc 留下的官方原文（state/<素材>.transcription.bak.json）。"""
+    bak = os.path.join(STATE_DIR, os.path.basename(mpath) + ".transcription.bak.json")
+    try:
+        with open(bak, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return None
+    # ★ 备份文件也可能是老版本写的（或被人改过）：不是 dict / 没有段就当没有，
+    #   否则 doc.get 会抛 AttributeError，把整轮重做打断。
+    if not isinstance(doc, dict):
+        return None
+    return doc if (doc.get("segments") or []) else None
+
+
+def _structure_doc(media, mpath):
+    """挑「借结构」用的官方转录：优先用第一次写回时备份的官方基线。
+
+    ★ 2026-12-12：写完一次之后，素材里的转录就是我们自己的文字。此后任何
+      重做（换模型、改设置）都会拿我们自己的分段当「官方结构」再切一遍，
+      边界会逐次微移 —— 实测两次重写后 12 918 → 12 881 字（相似度 0.9986），
+      专名没变但分段每次都在动。inject_doc 第一次写回时已经把当时的官方
+      原文备份下来了，只要当前转录确实是我们的（状态指纹一致）且基线还在，
+      就拿基线当结构源；官方重新转录过（指纹对不上）时仍然用当前转录。
+    """
+    cur = media.GetTranscription() or {}
+    st = _load_state(mpath) or {}
+    st_fp = st.get("fp")
+    if st_fp:
+        try:
+            fp, _n = _fp(cur)
+        except Exception:
+            fp = None
+        if fp and fp == st_fp:
+            base = _official_baseline(mpath)
+            if base is not None:
+                return base, "官方基线"
+    return cur, "当前转录"
+
+
+def _chain_doc(media, blocks, fps, cfg, words_abs=None, mpath=""):
     """把我们的识别结果对齐到官方转录结构上。返回 (doc, 说明)。
 
     对齐失败一律不写：宁可不改，也不能把文字写错段。
@@ -710,12 +767,13 @@ def _chain_doc(media, blocks, fps, cfg, words_abs=None):
       整体丢掉，下游 chain_align 只能段内均分。接上之后切点和词时间都是
       真实的，不再靠"官方词槽 + 吸附"猜。
     """
-    official = media.GetTranscription() or {}
+    official, src = _structure_doc(media, mpath)
     osegs = official.get("segments") or []
     if not osegs:
         return None, "官方转录为空"
+    log("  [结构] 借结构来源：%s（%d 段）" % (src, len(osegs)))
     our = CHAIN.attach_words(blocks, words_abs)
-    strip = bool(cfg.get("strip_punct", True))
+    strip = bool(cfg.get("strip_punct", False))
     try:
         new, _rep, st = CHAIN.align(osegs, our, fps, strip=strip)
     except Exception as e:
@@ -772,20 +830,69 @@ class Worker:
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.backend = backends.get(cfg.get("backend"),
-                                    model=(cfg.get("model") or None), log=log)
+        self.backend = self._make_backend(cfg)
+        self._bspec = self._spec_of(cfg)
         self.last_stats = {}          # 最近一次识别的诊断信息
         self.sink = sinks.get(cfg.get("sink"))
         log("后端：%s（可用=%s）" % (self.backend.name, self.backend.available()))
         if not self.backend.available():
             log("后端不可用：%s" % self.backend.reason())
 
-    def transcribe(self, path, on_progress=None, on_stage=None, need_words=False):
+    @staticmethod
+    def _spec_of(cfg):
+        """当前配置下的（识别模型, 对齐器设备, 批量大小）—— 变了就得重建后端。"""
+        return (((cfg.get("model") or None) or (cfg.get("asr_model") or None) or ""),
+                (cfg.get("align_device") or ""),
+                str(cfg.get("asr_batch") or ""))
+
+    @staticmethod
+    def _make_backend(cfg):
+        """按配置造后端。"""
+        return backends.get(cfg.get("backend"),
+                            # ★ 识别模型：model 是高级自定义路径（优先）；
+                            #   asr_model 是面板上的规格二选一（1.7b / 0.6b）。
+                            model=((cfg.get("model") or None)
+                                   or (cfg.get("asr_model") or None)),
+                            log=log,
+                            # ★ 对齐器放哪个设备：gpu（默认）/ cpu / auto。
+                            #   实测对齐器留在 GPU 才是快的那个：搬去 CPU 慢的
+                            #   是对齐本身（28 倍），整条管线慢 2.9 倍
+                            #   （详见 asr_engine.py 顶部 ALIGN_DEVICE）。
+                            align_device=(cfg.get("align_device") or None),
+                            # ★ 批量识别：一次 generate 处理几段（1 = 逐段跑）
+                            asr_batch=(cfg.get("asr_batch") or None))
+
+    def sync_backend(self, cfg):
+        """配置换了识别模型 / 对齐器设备 → 重建后端。
+
+        ★ 为什么必须重建：Engine 是后端懒加载后缓存下来的，不重建的话
+          用户在面板上把模型换成 0.6B，守护还在用 1.7B 跑 —— 界面上写着
+          "0.6B"实际跑的是 1.7B，跟"字数限制永远 12"是同一类
+          "看着生效其实没有"的坑。换之前先把旧模型卸掉，显存别白白占着。
+        """
+        spec = self._spec_of(cfg)
+        if spec == getattr(self, "_bspec", None):
+            return False
+        self._bspec = spec
+        log("识别设置变更：模型 %s / 对齐器 %s / 批量 %s → 重建后端"
+            % (spec[0] or "0.6b（默认）", spec[1] or "gpu（默认）",
+               spec[2] or "4（默认）"))
+        try:
+            self.backend.unload(log=log)
+        except Exception as e:
+            log("换模型时卸载旧模型失败：%s: %s" % (type(e).__name__, e))
+        self.backend = self._make_backend(cfg)
+        self.cfg = cfg
+        return True
+
+    def transcribe(self, path, on_progress=None, on_stage=None, need_words=False,
+                   on_batch=None):
         blocks = self.backend.transcribe(path,
                                           chars=int(self.cfg.get("chars") or 12),
                                           log=log, progress=on_progress,
                                           stage=on_stage,
-                                          need_words=need_words)
+                                          need_words=need_words,
+                                          batch_progress=on_batch)
         # ★ 把后端的诊断信息带出来（失败段数 / 首个错误）。
         #   没有它，do_one 分不清"这段没声音"和"所有片段都抛异常"。
         self.last_stats = getattr(self.backend, "last_stats", None) or {}
@@ -992,26 +1099,44 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
 
     # 当前阶段/进度：心跳线程要用它，否则每 2 秒会把阶段消息盖成「识别中…」
     _cur = {"state": "识别中…", "pct": 1}
+    # ★ 进度分两段：批量解码 1–55%，逐段/对齐 55–99%。
+    #   以前批量阶段一个回调都没有（47 分钟素材静默 2~6 分钟）；只补一段又会
+    #   让 1.7B 那种几分钟的对齐阶段卡在 99%。_pct_hi 保证只涨不落。
+    _pct_hi = [0]
 
-    def on_prog(cur, tot):
-        # ★ 识别中途也能停：进度回调里查 STOP，命中就抛出去中止
-        if os.path.exists(STOP_FILE):
-            raise Stopped()
+    def _pub_pct(pct):
+        pct = max(1, min(99, int(pct)))
+        if pct < _pct_hi[0]:
+            pct = _pct_hi[0]
+        else:
+            _pct_hi[0] = pct
+        _cur["state"] = "识别中 %d%%" % pct
+        _cur["pct"] = pct
+        _pub(cfg, state=_cur["state"], timeline=tl_name, media=base, pct=pct)
+
+    def _tick(force):
         now = time.time()
-        if now - _last_pub[0] < 2.0 and cur < tot:
-            return
+        if not force and now - _last_pub[0] < 2.0:
+            return False
         _last_pub[0] = now
         # ★ 识别途中也响应 UI 的模式/去标点切换（不用等整轮跑完）
         _apply_ui_toggle(cfg)
-        pct = int(cur * 100 / max(1, tot))
-        if pct < 1:
-            pct = 1
-        if pct > 99:
-            pct = 99
-        _cur["state"] = "识别中 %d%%" % pct
-        _cur["pct"] = pct
-        _pub(cfg, state=_cur["state"],
-             timeline=tl_name, media=base, pct=pct)
+        return True
+
+    def on_batch(cur, tot):
+        # ★ 识别中途也能停：进度回调里查 STOP，命中就抛出去中止
+        if os.path.exists(STOP_FILE):
+            raise Stopped()
+        if not _tick(False):
+            return
+        _pub_pct(1 + int(54 * cur / max(1, tot)))
+
+    def on_prog(cur, tot):
+        if os.path.exists(STOP_FILE):
+            raise Stopped()
+        if not _tick(cur >= tot):
+            return
+        _pub_pct(55 + int(44 * cur / max(1, tot)))
 
     _last_stage = [""]
 
@@ -1058,6 +1183,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         try:
             blocks = worker.transcribe(mpath, on_progress=on_prog,
                                        on_stage=on_stage,
+                                       on_batch=on_batch,
                                        # ★ 1.3.6.4：链式路径要逐字时间，短片段
                                        #   也必须对齐（见 Engine._need_align）。
                                        need_words=bool(chain))
@@ -1126,7 +1252,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     if chain:
         # 原生转录：官方结构已稳定，把文字对齐进去（不重新分段）
         _pub(cfg, state="对齐官方结构…", timeline=tl_name, media=base, pct=100)
-        doc, cerr = _chain_doc(media, blocks, fps, cfg, words_abs=words_abs)
+        doc, cerr = _chain_doc(media, blocks, fps, cfg, words_abs=words_abs,
+                               mpath=mpath)
         if doc is None:
             # ★ 日志说清「没写」而不是「失败」：结构不可用是故意不写。
             #   面板状态串保持原样 —— 面板靠它判断终态，改字要同步改契约。
@@ -1181,10 +1308,14 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     # ★ #6：写入后结构衰减。Resolve 会自己重排，这里量一下"借来的结构还剩多少"。
     try:
         mm = TR.measure_struct(doc, cur2, fps)
+        dseg = mm["w_segs"] - mm["r_segs"]
         log("  [结构] 写入 %d 段/%d 词 → 回读 %d 段/%d 词"
-            "（段合并 %d，说话人存活 %d，冲突 %d）"
+            "（段合并 %d、Resolve 补静音段 %d、说话人存活 %d、冲突 %d）"
             % (mm["w_segs"], mm["w_words"], mm["r_segs"], mm["r_words"],
-               mm["w_segs"] - mm["r_segs"], mm["spk_alive"], mm["spk_clash"]))
+               max(0, dseg), max(0, -dseg), mm["spk_alive"], mm["spk_clash"]))
+        if dseg > 0:
+            log("  [结构] 注：Resolve 会合并段间空隙 <1 秒的相邻段（它自己的官方转录"
+                "也是这个粒度），所以回读段数会比写入少；文字与时间轴不受影响")
         if mm["spk_clash"] > 0:
             log("  [结构] ⚠ %d 段合并后跨了多个说话人，标签归属不可靠"
                 % mm["spk_clash"])
@@ -1196,7 +1327,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     # 可选：SRT 跟原视频放一起；失败不影响转录
     #   ★ 标点策略跟转录正文保持一致：strip_punct 打开 → 全去（老行为）；
     #     关掉 → 保留标点，只去句号（选项 B，见 chain_align.DROP_PUNCT）。
-    _sp = bool(cfg.get("strip_punct", True))
+    _sp = bool(cfg.get("strip_punct", False))
 
     def _srt_txt(t):
         return TR.strip_punctuation(t) if _sp else CHAIN.clean_out(t)
@@ -1206,18 +1337,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         #   borrow 模式下 doc 的段边界用的是官方时间码，blocks 是识别器自己的
         #   块；两边各写一份会出现「SRT 和转录不是同一份字幕」。
         #   非语音段（"(...)" / "(Music)"）与空文本不进 SRT。
-        cues = []
-        for s in (doc.get("segments") or []):
-            if CHAIN.is_placeholder(s.get("text")):
-                continue
-            t = _srt_txt(s.get("text") or "")
-            if not t:
-                continue
-            try:
-                cues.append((CHAIN.tc2s(s["start"], fps),
-                             CHAIN.tc2s(s["end"], fps), t))
-            except Exception:
-                continue
+        # ★ 长段拆成标准短行 —— 见 _srt_cues_from_doc()。
+        cues = _srt_cues_from_doc(doc, fps, int(cfg.get("chars") or 12), _srt_txt)
         try:
             import asr_engine as _E
             srt_path = os.path.splitext(mpath)[0] + ".srt"
@@ -1238,6 +1359,56 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     # ★ 面板重绘统一放到本轮全部写完之后做一次（见 run_once 末尾），
     #   免得一轮写多个素材时页面来回跳。
     return True
+
+
+def _srt_cues_from_doc(doc, fps, max_chars=12, clean=None):
+    """doc → SRT 的 [(开始秒, 结束秒, 文字), ...]：标准短行。
+
+    ★ 为什么不能照抄 doc 的段：链式模式下 doc 的段是【官方转录结构】，
+      官方一段可能几十秒、一百多字（实测 31 秒 / 130 字），
+      直接写成一条根本不像字幕文件。
+    ★ 拆法：用 doc 段自带的词槽（官方逐词时间，已铺到我们的文字上），
+      断点落在词边界、时间取真实词时间 —— 和第三方字幕工具一个路子。
+      没有词槽时退回按字数比例摊。
+    ★ 文字一个都不改：先在【原文】上切行，切完再按标点策略洗每一行。
+      反过来（先洗标点再切）会掉字：实测行首的逗号会被吃掉，
+      「这挺好，就定下来了」变成「这挺好就定下来了」。
+      实测同一份 doc，新旧两种写法拼起来的文字逐字一致（496 字 = 496 字）。
+    """
+    import asr_engine as _E
+    if clean is None:
+        clean = CHAIN.clean_out
+    cues = []
+    for s in (doc.get("segments") or []):
+        if CHAIN.is_placeholder(s.get("text")):
+            continue
+        raw = s.get("text") or ""
+        if not raw:
+            continue
+        try:
+            st = CHAIN.tc2s(s["start"], fps)
+            en = CHAIN.tc2s(s["end"], fps)
+        except Exception:
+            continue
+        wrel = []
+        for w in (s.get("words") or []):
+            try:
+                a = CHAIN.tc2s(w["start"], fps) - st
+                b = CHAIN.tc2s(w["end"], fps) - st
+            except Exception:
+                continue                    # 官方没给词时间 → 跳过
+            wrel.append((w.get("text") or "", a, b))
+        try:
+            pieces = _E.srt_cues_from_text(raw, st, en, wrel, max_chars)
+        except Exception as e:
+            log("  SRT 拆行失败（%s: %s），本段按原样写" % (type(e).__name__, e))
+            pieces = [(st, en, raw)]
+        for (a, b, tx) in pieces:
+            t = clean(tx)
+            if not t:
+                continue
+            cues.append((a, b, t))
+    return cues
 
 
 def _media_fps(mi, fallback=25.0):
@@ -1575,6 +1746,11 @@ def main():
     while True:
         cfg = load_cfg()          # ★ 每轮重读：UI 改设置立即生效
         cfg = _apply_ui_toggle(cfg)
+        # ★ 换了识别模型 / 对齐器设备 → 重建后端（否则新设置不生效）
+        try:
+            worker.sync_backend(cfg)
+        except Exception as e:
+            log("重建后端失败：%s: %s" % (type(e).__name__, e))
         if os.path.exists(STOP_FILE):
             log("发现 STOP 文件，退出")
             # ★ 把闩拔掉再退：否则这个残留的 STOP 会让下一次启动秒退

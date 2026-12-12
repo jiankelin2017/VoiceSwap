@@ -45,9 +45,16 @@ def load_cfg(path=None):
 
 
 def base_sig(cfg):
-    """识别风格指纹：改了字符数 / 去标点，已经转好的也要重做。"""
-    return "c%s-p%d-l" % (int(cfg.get("chars") or 12),
-                          1 if cfg.get("strip_punct") else 0)
+    """识别风格指纹：字符数 / 去标点 / **识别模型**。
+
+    ★ 模型必须算进来（2026-12-12 修复）：以前只有 chars + strip_punct，于是切模型后
+      守护进程内的 _DOC_CACHE 仍然命中旧模型的识别块 —— 界面和状态都写着
+      1.7B，写回去的还是 0.6B 的文字（实测指纹与 0.6B 首跑完全一致）。
+      放进指纹后，切模型 = 设置变了 → 该素材按新模型重做（README 承诺的行为）。
+    """
+    model = str(cfg.get("model") or cfg.get("asr_model") or "").strip().lower() or "default"
+    return "c%s-p%d-m%s-l" % (int(cfg.get("chars") or 12),
+                              1 if cfg.get("strip_punct") else 0, model)
 
 
 def dict_sig(cfg=None):

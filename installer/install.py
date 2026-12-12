@@ -52,6 +52,10 @@ ASCII_LINK = "D:" + chr(92) + "VoiceSwapLink"
 
 ASR_REPO = "Qwen/Qwen3-ASR-1.7B-hf"
 ALIGNER_REPO = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+# ★ 0.6B 小模型：面板上的「识别模型」二选一要它。
+#   准 1.7B 快不了多少，但 8 GB 卡上它不跟 Resolve 抢显存（换页是慢的根因）。
+#   下不到不算安装失败 —— 只是面板上暂时选不了 0.6B。
+ASR_SMALL_REPO = "Qwen/Qwen3-ASR-0.6B-hf"
 SMALL_FILES = [
     "config.json", "generation_config.json", "tokenizer.json",
     "tokenizer_config.json", "preprocessor_config.json", "processor_config.json",
@@ -167,7 +171,7 @@ def is_junction(path):
         return False
 
 
-def download(url, dst, timeout=30, tries=3):
+def download(url, dst, timeout=30, tries=8):
     """带断点续传的下载。返回 True/False。"""
     for attempt in range(1, tries + 1):
         pos = os.path.getsize(dst) if os.path.exists(dst) else 0
@@ -194,6 +198,18 @@ def download(url, dst, timeout=30, tries=3):
                             print("\r    %s  %d%%" % (os.path.basename(dst), pct),
                                   end="", flush=True)
                 print()
+                # ★ 断流检测：有的镜像会提前 EOF，r.read() 拿到空串就被当成
+                #   "下完了"，实际留下一个半截的权重文件（实测 0.6B 的
+                #   1.49 GB 权重下到 574 MB 就"完成"了，模型加载后全是垃圾）。
+                #   必须拿落盘大小跟服务端声明的长度比一比，差了就接着下。
+                if total:
+                    now = os.path.getsize(dst)
+                    if now < pos + total:
+                        if now <= pos:
+                            log("    断流且该镜像不支持续传（%d/%d）" % (now, pos + total))
+                            return False
+                        log("    断流（%d/%d 字节），续传" % (now, pos + total))
+                        continue
                 return True
         except urllib.error.HTTPError as e:
             if e.code == 416 and pos:
@@ -231,7 +247,17 @@ def fetch_repo(repo, dst):
     return missing
 
 
-def verify_model(dst):
+def remote_size(url):
+    """问服务器这个文件多大（字节）；拿不到返回 0。"""
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=dict(UA))
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
+def verify_model(dst, repo=None):
     cfg = os.path.join(dst, "config.json")
     if not os.path.isfile(cfg):
         return "缺 config.json"
@@ -241,8 +267,22 @@ def verify_model(dst):
     except (OSError, ValueError):
         return "config.json 不是合法 JSON"
     w = os.path.join(dst, WEIGHT)
-    if not os.path.isfile(w) or os.path.getsize(w) < 50 * 1024 * 1024:
-        return "权重缺失或太小"
+    if not os.path.isfile(w):
+        return "权重缺失"
+    size = os.path.getsize(w)
+    if size < 50 * 1024 * 1024:
+        return "权重太小"
+    # ★ 跟服务器声明的大小对一次：镜像提前 EOF 也会返回"下载成功"，
+    #   半截的权重文件比没有更糟（能加载但全是垃圾）。
+    if repo:
+        want = 0
+        for name, tpl in MIRRORS:
+            want = remote_size((tpl % repo) + WEIGHT)
+            if want:
+                break
+        if want and size != want:
+            return "权重不完整（%.0f MB / 期望 %.0f MB）" % (size / 1048576.0,
+                                                           want / 1048576.0)
     return ""
 
 
@@ -336,9 +376,10 @@ def deploy(base, alias):
         else:
             with open(cfg, "w", encoding="utf-8") as f:
                 json.dump({"enabled": True, "check_sec": 10, "chars": 14,
-                           "model": "", "backend": "local-qwen3", "sink": "api",
+                           "model": "", "asr_model": "0.6b",
+                           "backend": "local-qwen3", "sink": "api",
                            "watch_folder": "自动转录", "order": "timeline_first",
-                           "clip_color": "", "strip_punct": True,
+                           "clip_color": "", "strip_punct": False,
                            "mode_folder": True, "mode_native": True,
                            "srt_export": True},
                           f, ensure_ascii=False, indent=1)
@@ -726,7 +767,8 @@ def do_uninstall(a, cleanup_only=False):
     time.sleep(2)
     if os.path.isfile(pidf):
         try:
-            pid = open(pidf, encoding="utf-8").read().strip()
+            with open(pidf, encoding="utf-8") as f:
+                pid = f.read().strip()
             if pid.isdigit():
                 subprocess.run(["taskkill", "/PID", pid, "/F"],
                                capture_output=True)
@@ -882,17 +924,31 @@ def main():
         for repo in (ASR_REPO, ALIGNER_REPO):
             name = repo.split("/")[-1]
             dst = os.path.join(models, name)
-            bad = verify_model(dst) if os.path.isdir(dst) else "未安装"
+            bad = verify_model(dst, repo) if os.path.isdir(dst) else "未安装"
             if not bad:
                 log("      %s 已就绪" % name)
                 continue
             log("      %s：%s → 开始下载" % (name, bad))
             missing = fetch_repo(repo, dst)
-            bad2 = verify_model(dst)
+            bad2 = verify_model(dst, repo)
             if missing or bad2:
                 log("      !! %s 不完整：缺 %s / %s" % (name, missing, bad2))
                 return 3
             log("      %s 完成" % name)
+        # ── 可选：0.6B 小模型（面板上的识别模型二选一）────────────────
+        sname = ASR_SMALL_REPO.split("/")[-1]
+        sdst = os.path.join(models, sname)
+        sbad = verify_model(sdst) if os.path.isdir(sdst) else "未安装"
+        if not sbad:
+            log("      %s 已就绪" % sname)
+        else:
+            log("      %s：%s → 开始下载（可选）" % (sname, sbad))
+            fetch_repo(ASR_SMALL_REPO, sdst)
+            sbad2 = verify_model(sdst, ASR_SMALL_REPO)
+            if sbad2:
+                log("      %s 不完整（%s）—— 面板上暂时选不了 0.6B" % (sname, sbad2))
+            else:
+                log("      %s 完成" % sname)
 
     log("\n[6/6] 集成…")
     if a.no_menu:

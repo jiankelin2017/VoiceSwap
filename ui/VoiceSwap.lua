@@ -461,7 +461,7 @@ local KNOWN_SETTABLE = {
     mode_folder = true, mode_native = true, watch_folder = true,
     clip_color = true, refresh_mode = true, chain_settle_rounds = true,
     chain_timeout_sec = true, notify_toast = true, notify_sound = true,
-    ai_fix = true, strip_punct = true,
+    ai_fix = true, strip_punct = true, asr_model = true,
 }
 
 local function config_keys()
@@ -563,6 +563,15 @@ local REFRESH_MODES = {
     { text = "刷新素材池", value = "page" },
     { text = "刷新时间线", value = "timeline" },
     { text = "不刷新", value = "none" },
+}
+-- ★ 识别模型二选一（值写进 config.json 的 asr_model）：
+--   默认 0.6B：8 GB 卡上实测 1.7B + 0.6B 对齐器加载完就占 99.7% 显存，
+--   加上 Resolve 必然触发换页；0.6B 只占 53%，还快约 1.2 倍。
+--   要更准就在这里切回 1.7B（显存 3.9 GB、准确率略高）。
+--   0.6B 在安装器里是可选下载，没装上的机器由引擎自动回落 1.7B。
+local ASR_MODELS = {
+    { text = "0.6B（快·省显存）", value = "0.6b" },
+    { text = "1.7B（准·慢）", value = "1.7b" },
 }
 
 -- ── 控件登记表 ──────────────────────────────────────────────────────────
@@ -857,6 +866,12 @@ local function build_window()
                         enum_ctl("ColorCtl", CLIP_COLORS, 0.36, "上色：无"),
                         ui:Label{ Weight = 0.17, Text = "" },
                     },
+                    ui:HGroup{ Weight = 0, Spacing = 8, MinimumSize = { 0, 34 }, MaximumSize = { 10000, 34 },
+                        ui:Label{ Weight = 0.34, Text = "" },
+                        ui:Label{ ID = "ModelLbl", Text = "识别模型", Weight = 0.13 },
+                        enum_ctl("ModelCtl", ASR_MODELS, 0.36, "模型：0.6B"),
+                        ui:Label{ Weight = 0.17, Text = "" },
+                    },
                     ui:Label{ ID = "Mode1Lbl", Text = "", Weight = 0,
                         MinimumSize = { 0, 30 }, MaximumSize = { 10000, 30 } },
 
@@ -984,6 +999,7 @@ local function style_all()
     L("QueueLbl", STYLE.hint)
     L("HintLbl", STYLE.hint)
     L("M1WatchLbl", STYLE.hint) L("M1ColorLbl", STYLE.hint)
+    L("ModelLbl", STYLE.hint)
     L("M2SettleLbl", STYLE.hint) L("M2TimeoutLbl", STYLE.hint)
     L("Mode1Lbl", "color:#8A8A8A;font-size:11px;")
     L("CapsLbl", "color:#C08A3E;font-size:11px;")
@@ -1006,7 +1022,8 @@ local function style_all()
     -- 一个输入框就能把整栏撑到 380+，两栏加起来比窗口还宽 → 右侧被切掉。
     -- 这里统一把宽度下限压到 0（高度保留），让布局按 Weight 分配。
     for _, id in ipairs({ "M1WatchLbl", "M1ColorLbl", "M2SettleLbl", "M2TimeoutLbl",
-                          "RefreshLbl", "AiUrlLbl", "AiModelLbl", "AiKeyLbl" }) do
+                          "RefreshLbl", "AiUrlLbl", "AiModelLbl", "AiKeyLbl",
+                          "ModelLbl" }) do
         local o = win:Find(id)
         if o then pcall(function() o.MinimumSize = { 0, 18 } end) end
     end
@@ -1186,7 +1203,7 @@ local function diag_text(st)
             tostring(wgeo[3]), tostring(wgeo[4]), tostring(wcx), tostring(wcy)))
     end
     local ids = { "FolderBtn", "WatchEdit", "WatchBtn", "M1WatchLbl", "ColorCtl",
-                  "M1ColorLbl", "NativeBtn", "ToastChk", "SoundChk", "SettleCtl",
+                  "M1ColorLbl", "ModelCtl", "ModelLbl", "NativeBtn", "ToastChk", "SoundChk", "SettleCtl",
                   "M2SettleLbl", "TimeoutCtl", "M2TimeoutLbl", "ExportBtn",
                   "ImportBtn", "DictBtn", "StripChk", "RefreshCtl", "RefreshLbl",
                   "AiUrlLbl", "AiUrlEdit", "AiModelLbl", "AiModelEdit", "AiSaveBtn",
@@ -1340,6 +1357,7 @@ end
 -- ── 刷新 ────────────────────────────────────────────────────────────────
 local lastLog, lastAiLog = "", nil
 local lastWatch, lastColor, lastRefresh = nil, nil, nil
+local lastModel = nil
 local lastAiUrl, lastAiModel, lastAiCustom = nil, nil, nil
 local lastSettle, lastTimeout = nil, nil
 local lastCaps = nil
@@ -1467,6 +1485,7 @@ local function refresh()
         end
         group("watch_folder", { "M1WatchLbl", "WatchEdit", "WatchBtn" })
         group("clip_color", { "M1ColorLbl", "ColorCtl" })
+        group("asr_model", { "ModelLbl", "ModelCtl" })
         group("chain_settle_rounds", { "M2SettleLbl", "SettleCtl" })
         group("chain_timeout_sec", { "M2TimeoutLbl", "TimeoutCtl" })
         group("notify_toast", { "ToastChk" })
@@ -1592,6 +1611,19 @@ local function refresh()
         end
     end
     enum_poll("ColorCtl", "clip_color", "clip_color.set", "素材上色")
+    -- 识别模型：面板改 → 写 asr_model.set → 守护回写 config.json → 回显
+    local am = st and st.asr_model
+    if am ~= nil then am = tostring(am) end
+    if am ~= nil then
+        pending_clear("asr_model", am)
+        local mshow = pending_get("asr_model")
+        if mshow == nil then mshow = am end
+        if mshow ~= lastModel then
+            lastModel = mshow
+            enum_set("ModelCtl", mshow)
+        end
+    end
+    enum_poll("ModelCtl", "asr_model", "asr_model.set", "识别模型")
     local m1 = win:Find("Mode1Lbl")
     if m1 then
         if not st then
@@ -2074,6 +2106,7 @@ local timer = ui.Timer({ ID = "Tick", Interval = 1000, SingleShot = false })
 do
     style_all()
     bind_enum_button("ColorCtl", "clip_color.set", "clip_color", "素材上色")
+    bind_enum_button("ModelCtl", "asr_model.set", "asr_model", "识别模型")
     bind_enum_button("SettleCtl", "chain_settle.set", "chain_settle_rounds", "稳定判定")
     bind_enum_button("TimeoutCtl", "chain_timeout.set", "chain_timeout_sec", "等待上限")
     bind_enum_button("RefreshCtl", "refresh_mode.set", "refresh_mode", "写完刷新")

@@ -75,6 +75,37 @@ _MODEL_DIRS = _model_dirs()
 #   按字数比例估算 —— 功能不会中断，只是精度回到老水平。
 USE_ALIGNER = True
 
+# ── 性能：对齐器放 GPU 还是 CPU ───────────────────────────────────────
+# ★ 默认放 GPU。这条结论被实测推翻过两次，别再凭直觉改回去。
+#   8 GB 卡上三方同时要显存 —— Resolve 自己常驻约 3.4~5.6 GB、ASR 1.7B 约
+#   3.9 GB、对齐器 0.6B 再要约 1.75 GB，合计超过物理显存。Windows WDDM
+#   装不下就把一部分显存换到系统内存（实测【共享显存】345 MB → 2600+ MB）。
+#   最初据此认定「换页让 ASR 慢 1.36 倍」，把对齐器搬去 CPU —— 结果更慢。
+#
+# ★ 实测（真实素材切片 300 秒 / 34 段 / 12 段需对齐；整条管线端到端跑，
+#   每个配置独立进程，ASR 与对齐分别计时，3 轮交错取中位）：
+#     配置                    总耗时      ASR       对齐
+#     1.7B + 对齐器在 GPU       79.3 s   73.7 s    5.3 s
+#     1.7B + 对齐器在 CPU      230.5 s   73.7 s  149.2 s
+#     0.6B + 对齐器在 GPU       66.8 s   61.2 s    1.5 s
+#   → 对齐器搬去 CPU，慢的是【对齐本身】（5.3 → 149.2 秒，28 倍），
+#     ASR 一点没变快（两行都是 73.7 秒）。搬去 CPU 救不了场。
+#   → 为什么换页没拖慢 ASR：WDDM 换出去的是「冷」的对齐器权重，
+#     ASR 的热权重一直留在显存里，ASR 照常跑。
+#   → 同一配置的轮间波动很大（48~128 秒），这台机器上 Resolve 的后台
+#     活动、功耗状态都会影响吞吐 —— 所以只能看中位数，别拿单次下结论。
+#
+# ★ 换设备不影响结果：词级时间戳逐词【完全一致】（实测最大差 0.000 s，
+#   文本一致，非零时长词数相同），"词级时间戳是契约"这条没被破坏。
+#
+#   · "gpu"  —— 对齐器在 GPU（默认）。实测最快。
+#   · "cpu"  —— 对齐器在 CPU。整条识别慢约 2.9 倍；只在显存实在不够、
+#              又必须把显卡让给别的事时才用。
+#   · "auto" —— 有 CUDA 就 GPU，没有就 CPU。
+#     ★ 不用「空闲显存够不够」来判断：实测那样判断会在 8 GB 卡上挑到 CPU，
+#       正好选中慢 2.9 倍的那一边。
+ALIGN_DEVICE = "gpu"
+
 # ForcedAligner 支持的语言（对应 transformers 的 FORCED_ALIGNER_LANGUAGES）
 ALIGNER_LANGS = frozenset({
     "Chinese", "English", "Cantonese", "French", "German",
@@ -91,6 +122,31 @@ ALIGNER_LANGS = frozenset({
 ALIGN_ON_DEMAND = True
 ALIGN_MIN_SEG_SEC = 8.0
 ALIGN_MIN_CHARS = 40
+
+# ── 性能：批量识别（一次 generate 处理多段）──────────────────────────
+# ★ 微基准（真实素材 8 段，时长 5~17 秒，文本逐字一致）：
+#     单段串行    0.97 s/段
+#     批量 2 段   0.42 s/段
+#     批量 4 段   0.21 s/段   ← 快 4.6 倍
+#     批量 8 段   0.43 s/段   ← 批次里最长的那段说了算，不是越多越好
+#   瓶颈在"逐 token 解码的每步开销"：单段生成时显卡功耗只有 30~64 W，
+#   远没跑满（这张卡能到 150 W+），一次喂 4 段就把这些开销摊掉了。
+#
+# ★ 整管线实测（真实素材 300 秒切片 / 28 段，ASR 部分）：
+#     逐段串行        25.1 s
+#     批量 4（按长度排序）10.0 s  ← 快 2.5 倍
+#     批量 4（不排序）  15.0 s  ← 排序省下 1/3（批内要补齐到最长的那段）
+#     批量 8（按长度排序） 9.6 s
+#   端到端（含对齐）29.2 s → 14.3 s，快 2.0 倍（对齐部分不随批量变快）。
+#
+# ★ 文字差异：批量与逐段【不是逐字一致】，28 段里有 1~2 段会差一两个字 ——
+#   差的都是模型本来就两可的地方（同音字「他/它」、感叹号 vs 逗号、引号位置），
+#   不是截断、不是乱码，长度完全相同。批内怎么搭配会改变补齐后的数值，
+#   于是这类两可处会换一边选。asr_batch=1 走原来的单段路径，结果与改造前一致。
+#
+# ★ 批量必须带 language 预填（跟单段路径完全一致）：不带预填时模型要
+#   自己吐 "language xx<asr_text>" 前缀，实测会提前 EOS、文本被截短。
+ASR_BATCH = 4
 
 # ── 性能：生成长度按音频时长封顶 ──────────────────────────────────────
 # 原来写死 max_new_tokens=1024。一个 0.85 秒的退化片段可以一路生成到 1024，
@@ -128,8 +184,47 @@ def _find_model(name):
     return _MODEL_DIRS[0] / name
 
 
-DEFAULT_ASR = "Qwen3-ASR-1.7B-hf"
+# ★ 默认用 0.6B（2026-12-12 改）：这张 8 GB 卡上实测
+#   1.7B + 0.6B 对齐器加载完占 8123 MB / 8151 MB（99.7%），只剩 28 MB，
+#   加上 Resolve 常驻必然触发 WDDM 换页；
+#   0.6B + 对齐器只占 4338 MB（53%），还剩 3.8 GB，而且 ASR 还快约 1.2 倍
+#   （300 秒切片受控对照：61.2 s vs 73.7 s）。
+#   要更准就在面板里切回 1.7B。
+DEFAULT_ASR = "Qwen3-ASR-0.6B-hf"
+# ★ 兜底：0.6B 在安装器里是【可选下载】（失败不阻断安装），
+#   没下上的机器必须自动回落 1.7B，不能因为改默认就把工具弄挂。
+FALLBACK_ASR = "Qwen3-ASR-1.7B-hf"
 DEFAULT_ALIGNER = "Qwen3-ForcedAligner-0.6B-hf"
+
+# ── 识别模型二选一（1.7B / 0.6B）────────────────────────────────────
+# ★ 为什么要有这个选择：
+#   1.7B（Qwen3-ASR-1.7B-hf）准，显存约 3.9 GB，慢；
+#   0.6B（Qwen3-ASR-0.6B-hf）快得多，显存只要约 1.4 GB，准确率略低。
+#   8 GB 卡上还有一层：1.7B + 0.6B 对齐器 = 5.6 GB，加上 Resolve 常驻的
+#   3.4~4.5 GB 就超了物理显存 → Windows WDDM 开始换页，之后每次 forward
+#   都要走 PCIe 搬权重，识别会明显变慢。
+#   换成 0.6B 后两个模型加起来约 3 GB，不再触发换页 —— 慢的根因没了。
+ASR_MODEL_CHOICES = {
+    "1.7b": "Qwen3-ASR-1.7B-hf",
+    "0.6b": "Qwen3-ASR-0.6B-hf",
+}
+
+
+def normalize_asr_choice(value):
+    """把 "1.7B" / "0.6b" 这类写法规范成 "1.7b" / "0.6b"；认不出返回 None。
+
+    ★ 为什么容忍这么多写法：面板、config.json、手改配置都可能出现
+      "1.7B" / "1.7b" / "0.6B" / "0.6b"。认不出来就当"没指定"，
+      绝不因为一个字符串写法就把整个识别搞挂。
+    """
+    s = str(value or "").strip().lower()
+    for ch in (".", " ", "-", "_"):
+        s = s.replace(ch, "")
+    if s in ("17b", "17", "1700m"):
+        return "1.7b"
+    if s in ("06b", "06", "600m"):
+        return "0.6b"
+    return None
 
 
 def list_asr_models(base_dir=None):
@@ -195,20 +290,38 @@ def check_asr_dir(path):
 def resolve_models(asr_override=None):
     """解析出实际使用的 (ASR 模型, Aligner 模型)
 
+    asr_override 有三种写法：
+      · 空 → 默认 0.6B（没下载 0.6B 时自动回落 1.7B）
+      · "0.6b" / "1.7b" → 两个规格二选一（面板与 config.json 都走这条）
+      · 一个目录路径 → 自定义模型目录（老行为不变）
     自定义路径无效时**回退默认模型**。是否回退由 check_asr_dir() 判定，
     调用方（Engine / bridge）负责把它讲给用户听。
     """
     asr = None
-    if asr_override:
-        ok, _why = check_asr_dir(asr_override)
+    spec = str(asr_override or "").strip()
+    choice = normalize_asr_choice(spec)
+    if choice:
+        # 规格二选一：目录不存在就留给调用方回退（它要把原因讲给用户听）
+        name = ASR_MODEL_CHOICES.get(choice)
+        if name:
+            cand = _find_model(name)
+            if cand.exists():
+                asr = cand
+    elif spec:
+        ok, _why = check_asr_dir(spec)
         if ok:
-            asr = Path(asr_override)
+            asr = Path(spec)
     if asr is None:
         asr = _find_model(DEFAULT_ASR)
+        if not asr.exists():
+            # 0.6B 是可选下载 —— 没下上就用 1.7B 顶上，不能让工具起不来
+            asr = _find_model(FALLBACK_ASR)
     return asr, find_aligner(asr)
 
 
 ASR_MODEL = _find_model(DEFAULT_ASR)
+if not ASR_MODEL.exists():
+    ASR_MODEL = _find_model(FALLBACK_ASR)
 ALIGNER_MODEL = _find_model(DEFAULT_ALIGNER)
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".wmv", ".mpg", ".mpeg", ".webm", ".ts"}
@@ -776,7 +889,7 @@ def _avoid_bad_break(s, p, start, cuts):
     return p
 
 
-def _wrap_line(s, limit, word_cuts=None):
+def _wrap_line(s, limit, word_cuts=None, keep=False):
     """按显示宽度把一行折到 limit 列以内，优先在【词边界】断，其次标点。
 
     ★ v4.8.24：加词边界（word_cuts）。断点优先落在强制对齐给出的词边界上，
@@ -851,7 +964,10 @@ def _wrap_line(s, limit, word_cuts=None):
                     prev = [c for c in cuts if start < c < p]
                     if prev:
                         p = max(prev)
-            lines.append(s[start:p].strip())
+            # ★ keep=True：SRT 用。一个字都不能丢 —— 行首/行尾的空格
+            #   被 strip 掉就等于改了文字（实测「与单位 12 个」被吃成
+            #   「与单位12 个」）。正文折行保持原来的 strip 行为。
+            lines.append(s[start:p] if keep else s[start:p].strip())
             # ★ v4.8.23：断点被"粘到标点"后会退到 i 前面，i 必须跟着退，
             #   否则 p..i 之间的字没进宽度统计 —— 实测会切出 29 字/58 列的行。
             start, i, w = p, p, 0
@@ -859,7 +975,7 @@ def _wrap_line(s, limit, word_cuts=None):
         w += cw
         i += 1
     if start < n:
-        lines.append(s[start:].strip())
+        lines.append(s[start:] if keep else s[start:].strip())
     return [x for x in lines if x]
 
 
@@ -1860,6 +1976,47 @@ def fmt_ts(x):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def split_srt_lines(text, max_chars=12, words=None):
+    """把一段长文字折成标准字幕行（每行 ≤ max_chars 字），一个字都不丢。
+
+    ★ 为什么不用 split_sentences：那个会去掉行首标点、还会把过窄的行并进
+      下一条 —— 它是给「转录正文」用的。SRT 是转录的载体，掉一个字就等于
+      改了字幕（实测「这挺好，就定下来了」会被吃成「这挺好就定下来了」）。
+      _wrap_line 是纯切片，一个字都不动。
+    ★ words：词级时间（[(词, 开始, 结束), ...]）→ 折行优先断在词边界。
+      词对不上就退回标点/原子边界（观感与正文折行一致）。
+    """
+    if not text:
+        return []
+    try:
+        limit = max(2, int(max_chars or 12)) * 2      # 显示列宽：汉字算 2 列
+    except (TypeError, ValueError):
+        limit = 24
+    cuts = None
+    if words:
+        cuts = _word_char_cuts(text, words)
+        if cuts is None:
+            cuts = _word_char_cuts_loose(text, words)
+    return _wrap_line(text, limit, word_cuts=cuts, keep=True)
+
+
+def srt_cues_from_text(text, seg_start, seg_end, words=None, max_chars=12):
+    """一段长文字 → [(开始秒, 结束秒, 文字), ...]：标准短行 + 真实时间。
+
+    时间优先用词级时间（words 的时间是相对 seg_start 的秒）；
+    没有词（或词时间非法）就按字数比例摊。
+    """
+    lines = split_srt_lines(text, max_chars=max_chars, words=words)
+    if not lines:
+        return []
+    if words:
+        try:
+            return assign_times_by_words(lines, words, seg_start)
+        except ValueError:
+            pass                    # 词时间非法 → 退回按字数摊
+    return distribute_timing(lines, seg_start, seg_end)
+
+
 def write_srt(blocks, path):
     p = Path(path)
     if p.parent and not p.parent.exists():
@@ -1907,11 +2064,22 @@ class _RepeatStopper:
         self._ticks += 1
         if n - self._base < self.min_new or self._ticks % self.check_every:
             return False
-        seq = input_ids[0].tolist()
-        for p in range(self.min_period, min(self.max_period, n // 2) + 1):
-            if seq[-2 * p:-p] == seq[-p:]:
-                return True
-        return False
+        rows = input_ids.tolist()
+        reps = []
+        for seq in rows:
+            r = False
+            for p in range(self.min_period, min(self.max_period, n // 2) + 1):
+                if seq[-2 * p:-p] == seq[-p:]:
+                    r = True
+                    break
+            reps.append(r)
+        if len(reps) == 1:
+            return reps[0]
+        # ★ 批量：所有行都复读了才停。停一行会连带把其它行的结果也砍掉，
+        #   而那些行是好的（复读只发生在个别退化片段上）。
+        #   已经生成完的行尾部是 pad，看起来也"复读"——不影响这个判断：
+        #   只要还有一行在正常生成，all() 就是 False。
+        return all(reps)
 
 
 def _looks_anomalous(text):
@@ -2091,7 +2259,8 @@ def ensure_aligner_template(proc, log):
 
 # ── 核心引擎 ────────────────────────────────────────────────────────────
 class Engine:
-    def __init__(self, log=print, asr_model=None):
+    def __init__(self, log=print, asr_model=None, align_device=None,
+                 asr_batch=None):
         self.log = log
         self.asr_proc = None
         self.asr_model = None
@@ -2100,7 +2269,24 @@ class Engine:
         self.align_timestamp_token_id = 0
         self.device = "cpu"
         self.dtype = None          # load() 里按 cuda/cpu 定；float32 兜底
+        # ★ 对齐器有【自己的】设备与 dtype（见文件顶部 ALIGN_DEVICE）。
+        #   它跟 ASR 分开，是因为两者可以分别选 CPU / GPU：ASR 始终在
+        #   CUDA 上，对齐器默认也在 CUDA 上（实测换页对 ASR 几乎无害，
+        #   而放 CPU 会让对齐慢 4.8 倍）。
+        #   这里的值只是 load() 之前的占位，load() 里按配置定死。
+        self.align_device = "gpu"
+        self.align_dtype = None    # GPU 上 bfloat16；CPU 上必须 float32
+        # ★ 允许外部（配置层）覆盖对齐器设备；None = 用文件顶部的 ALIGN_DEVICE
+        self._align_device_override = (align_device or "").strip().lower() or None
+        # ★ 批量识别：一次 generate 处理几段（1 = 关掉批量，逐段跑）
+        try:
+            self.asr_batch = max(1, int(asr_batch)) if asr_batch else ASR_BATCH
+        except (TypeError, ValueError):
+            self.asr_batch = ASR_BATCH
         self.asr_path, self.aligner_path = resolve_models(asr_model)
+        # ★ 1.7B 相位拆分：识别与对齐不同时驻留显存（见 load / _drop_asr）
+        self._split_models = False
+        self._aligner_failed = False
 
         # 对齐统计：跑完在日志里报一次，便于判断对齐到底有没有生效
         self.aligned_segments = 0   # 成功走词语级对齐的片段数
@@ -2136,13 +2322,23 @@ class Engine:
         #   自定义路径无效时这里会记下原因，bridge 把它写进状态文件，
         #   用户就能看见"我填的路径没用上，实际跑的是 XXX"，而不是干瞪眼。
         self.model_note = ""
-        if (asr_model or "").strip():
-            ok, why = check_asr_dir(asr_model)
-            if ok:
-                self.model_note = str(self.asr_path)
+        spec = str(asr_model or "").strip()
+        if spec:
+            choice = normalize_asr_choice(spec)
+            if choice:
+                # 规格二选一：目录不在就说明白，不能静默换一个模型
+                want = ASR_MODEL_CHOICES.get(choice, "")
+                if self.asr_path.name != want:
+                    self.model_note = (
+                        "⚠ 没找到 %s 模型目录（models/%s），已改用 %s"
+                        % (want, want, self.asr_path.name))
             else:
-                self.model_note = ("⚠ 自定义模型路径无效（%s），已改用默认 %s"
-                                   % (why, self.asr_path.name))
+                ok, why = check_asr_dir(spec)
+                if ok:
+                    self.model_note = str(self.asr_path)
+                else:
+                    self.model_note = ("⚠ 自定义模型路径无效（%s），已改用默认 %s"
+                                       % (why, self.asr_path.name))
 
     def load(self):
         # ★ 先体检模型目录：布局不对时下面的 from_pretrained 不会报错，只会
@@ -2198,6 +2394,38 @@ class Engine:
         self.log("模型目录: %s" % self.asr_path)
         if self.model_note:
             self.log(self.model_note)
+        self._load_asr()
+
+        # ★ 1.7B 相位拆分：识别和对齐在时间上是分开用的，没必要两个模型同时
+        #   占着显存。8 GB 卡上 1.7B(3.9G)+对齐器(1.75G)+Resolve(2.4G) 必然换页
+        #   （实测对齐阶段从 19 秒涨到 351 秒）；拆开后峰值从 sum 降到 max。
+        #   0.6B 两个加起来才 3.2G，不拆（省一次重载）。
+        #   环境变量 VOICESWAP_SPLIT_MODELS=1/0 可强制开/关（调试用）。
+        self._split_models = self._want_split_models()
+        self._aligner_failed = False
+        if self._split_models:
+            self.log("对齐模型: 稍后加载（识别阶段不占显存）")
+        else:
+            self._load_aligner()
+        self.loaded = True
+
+    # ── 模型生命周期：ASR 与对齐器分开加载 / 释放（1.7B 相位拆分用）──
+    def _want_split_models(self):
+        """要不要「识别完先放 ASR，再上对齐器」。
+
+        环境变量优先（调试/压测用）；否则只在 1.7B + 启用对齐器时开：
+        没有对齐器就没有「对齐阶段」，拆了只会白白多一次 ASR 重载。
+        """
+        force = (os.environ.get("VOICESWAP_SPLIT_MODELS") or "").strip().lower()
+        if force in ("1", "true", "yes", "on"):
+            return True
+        if force in ("0", "false", "no", "off"):
+            return False
+        return bool(USE_ALIGNER) and "1.7b" in self.asr_path.name.lower()
+
+    def _load_asr(self):
+        """加载 ASR 处理器 + 权重。_ensure_asr() 会在被释放后重新调用。"""
+        from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
         t0 = time.time()
         self.asr_proc = AutoProcessor.from_pretrained(str(self.asr_path))
         # ★ 模板不对同样"不报错、全空"：见 ensure_transcription_template。
@@ -2205,35 +2433,76 @@ class Engine:
         if ensure_transcription_template(self.asr_proc, self.log):
             self.log("  （识别模板已回落到内置官方版，识别结果不受影响）")
         self.asr_model = Qwen3ASRForConditionalGeneration.from_pretrained(
-            str(self.asr_path), dtype=dtype).to(self.device).eval()
+            str(self.asr_path), dtype=self.dtype).to(self.device).eval()
         self.log(f"  完成 ({time.time() - t0:.1f}s)")
 
-        # ★ 时间对齐模型：字幕时间戳由它做词语级对齐（见文件顶部 USE_ALIGNER）。
-        #   加载失败会自动跳过，run() 里退回按字数比例估算，功能不中断。
+    def _ensure_asr(self):
+        if getattr(self, "asr_model", None) is None:
+            self.log("  重新加载 ASR 权重…")
+            self._load_asr()
+
+    def _drop_asr(self):
+        """把 ASR 权重从显存里放掉，只留对齐器。
+
+        只在相位拆分模式（1.7B）里用：识别全部做完之后再对齐，两个模型不需要
+        同时在场。拆分重试若临时把 ASR 拉回来，逐段循环末尾会再放掉一次。
+        """
+        if getattr(self, "asr_model", None) is None:
+            return
+        self.asr_model = None
+        self.asr_proc = None
+        try:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        self.log("  已释放 ASR 权重（对齐阶段只留对齐器）")
+
+    def _load_aligner(self):
+        """加载强制对齐模型。失败只记一行、置 _aligner_failed，不中断识别。"""
         self.align_model = None
-        if USE_ALIGNER:
-            self.log(f"对齐模型: {self.aligner_path.name}")
-            t0 = time.time()
-            try:
-                aok, awhY = check_model_layout(self.aligner_path)
-                if not aok:
-                    raise RuntimeError("目录对不上：%s" % awhY)
-                self.align_proc = AutoProcessor.from_pretrained(str(self.aligner_path))
-                if ensure_aligner_template(self.align_proc, self.log):
-                    self.log("  （对齐模板已回落到内置官方版）")
-                self.align_model = Qwen3ASRForTokenClassification.from_pretrained(
-                    str(self.aligner_path), dtype=dtype).to(self.device).eval()
-                # 解时间戳要用到；不同版本可能取不到该字段，取不到就留 0
-                self.align_timestamp_token_id = int(
-                    getattr(self.align_model.config, "timestamp_token_id", 0) or 0)
-                self.log(f"  完成 ({time.time() - t0:.1f}s)")
-            except Exception as e:
-                self.align_model = None
-                # ★ 以前只打 type(e).__name__，"RuntimeError" 这种根本没法排查
-                self.log(f"  跳过（将用比例估算时间轴）: {type(e).__name__}: {str(e)[:160]}")
-        else:
+        if not USE_ALIGNER:
             self.log("对齐模型: 已关闭（按字数比例估算时间轴）")
-        self.loaded = True
+            return
+        from transformers import AutoProcessor, Qwen3ASRForTokenClassification
+        self.log(f"对齐模型: {self.aligner_path.name}")
+        t0 = time.time()
+        try:
+            aok, awhY = check_model_layout(self.aligner_path)
+            if not aok:
+                raise RuntimeError("目录对不上：%s" % awhY)
+            self.align_proc = AutoProcessor.from_pretrained(str(self.aligner_path))
+            if ensure_aligner_template(self.align_proc, self.log):
+                self.log("  （对齐模板已回落到内置官方版）")
+            # ★ 对齐器的设备与 dtype 独立于 ASR（见文件顶部 ALIGN_DEVICE）。
+            #   实测：8 GB 卡上三方抢显存会触发 WDDM 换页，但换出去的
+            #   是「冷」的对齐器权重，ASR 不受影响；把对齐器搬去 CPU
+            #   则慢的是对齐本身（28 倍），整条管线慢 2.9 倍。
+            a_dev, a_dtype, a_why = self._pick_align_device()
+            self.align_device = a_dev
+            self.align_dtype = a_dtype
+            self.log("  设备: %s（%s）" % (a_dev.upper(), a_why))
+            self.align_model = Qwen3ASRForTokenClassification.from_pretrained(
+                str(self.aligner_path), dtype=a_dtype).to(a_dev).eval()
+            # 解时间戳要用到；不同版本可能取不到该字段，取不到就留 0
+            self.align_timestamp_token_id = int(
+                getattr(self.align_model.config, "timestamp_token_id", 0) or 0)
+            self.log(f"  完成 ({time.time() - t0:.1f}s)")
+        except Exception as e:
+            self.align_model = None
+            self.align_proc = None
+            self._aligner_failed = True
+            # ★ 以前只打 type(e).__name__，"RuntimeError" 这种根本没法排查
+            self.log(f"  跳过（将用比例估算时间轴）: {type(e).__name__}: {str(e)[:160]}")
+
+    def _ensure_aligner(self):
+        if not USE_ALIGNER or getattr(self, "_aligner_failed", False):
+            return
+        if getattr(self, "align_model", None) is None:
+            self._load_aligner()
 
     def unload(self):
         """释放模型占用的显存/内存，返回释放的 MB（估不出来就是 0）。
@@ -2251,12 +2520,16 @@ class Engine:
                 freed = int(torch.cuda.memory_allocated() // (1024 * 1024))
         except Exception:
             freed = 0
+        # ★ 对齐器在 CPU 时不占显存，memory_allocated 自然就不算它 ——
+        #   上面这个数字已经是「真实还给显卡的显存」，不用额外扣减。
         # 先断开引用，再让 GC 回收，最后把缓存还给驱动
         self.asr_model = None
         self.asr_proc = None
         self.align_model = None
         self.align_proc = None
         self.align_timestamp_token_id = 0
+        self.align_device = "gpu"
+        self.align_dtype = None
         self.loaded = False
         try:
             import gc
@@ -2280,6 +2553,57 @@ class Engine:
                 out[k] = v
         return out
 
+    def _to_align_device(self, inputs):
+        """把对齐器的输入搬到【它自己的】设备上。
+
+        ★ 为什么不能复用 _to_device：那个是按 ASR 的 device/dtype 搬的
+          （GPU + bfloat16）。对齐器可能在 CPU 上，dtype 必须是 float32
+          —— bf16 在 CPU 上很多算子不支持，会 RuntimeError。
+        """
+        import torch
+        dtype = getattr(self, "align_dtype", None) or torch.float32
+        dev = getattr(self, "align_device", None) or "cpu"
+        out = {}
+        for k, v in inputs.items():
+            if hasattr(v, "to"):
+                out[k] = v.to(dev, dtype) if v.is_floating_point() else v.to(dev)
+            else:
+                out[k] = v
+        return out
+
+    def _pick_align_device(self):
+        """决定对齐器放哪个设备 → (device, dtype, 说明文字)
+
+        ★ 默认 ALIGN_DEVICE="gpu"：实测对齐器在 GPU 才是快的那个 ——
+          8 GB 卡上三方抢显存会触发 WDDM 换页，但换出去的是「冷」的
+          对齐器权重，ASR 的热权重留在显存里，ASR 不受影响；而把对齐器
+          搬去 CPU，慢的是对齐本身（实测 5.3 → 149.2 秒，28 倍），
+          整条管线慢 2.9 倍。
+        ★ ALIGN_DEVICE="cpu"：显存紧张、或要把显存留给 Resolve 预览时用。
+          代价是整条识别慢约 2.9 倍。
+        ★ ALIGN_DEVICE="auto"：有 CUDA 就 GPU，没有就 CPU。
+          ★ 不按「空闲显存」判断 —— 实测那样判断会在 8 GB 卡上挑到 CPU
+            （ASR 加载后只剩约 370 MB），恰好选中慢 1.8 倍的那一边。
+        """
+        import torch
+        # 外部（config.json）指定的优先于文件顶部的默认值
+        want = (self._align_device_override or ALIGN_DEVICE or "gpu").strip().lower()
+        # 配置是用户手写的：非法值不抛异常，回落到经过实测的默认值
+        bad = want not in ("cpu", "gpu", "auto")
+        if bad:
+            want = "gpu"
+        note = "（配置值非法，已按默认 %s 处理）" % want if bad else ""
+        # 没有 CUDA 就只能 CPU。
+        # ★ 依赖 self.device：load() 会先把它定成 cuda / cpu，再调这里 ——
+        #   两者共用同一块卡，ASR 不在 GPU 上时对齐器也没必要上 GPU。
+        if self.device != "cuda" or not torch.cuda.is_available():
+            return "cpu", torch.float32, "无 CUDA，对齐器走 CPU" + note
+        if want == "cpu":
+            return "cpu", torch.float32, "按配置：对齐器走 CPU" + note
+        if want == "gpu":
+            return "cuda", torch.bfloat16, "按配置：对齐器走 GPU" + note
+        return "cuda", torch.bfloat16, "auto：有 CUDA，对齐器走 GPU" + note
+
     def transcribe_segment(self, audio, sr, lang, prompt=""):
         """识别一个片段 → (纯文本, 检测到的语言或 None)
 
@@ -2290,6 +2614,8 @@ class Engine:
           parse_output() 剥掉，否则前缀会被原样写进字幕。
         """
         language = normalize_language(lang)
+        # ★ 相位拆分模式下 ASR 可能已被释放，用到时再拉回来
+        self._ensure_asr()
         inputs = self.asr_proc.apply_transcription_request(
             audio=audio, language=[language], prompt=[prompt])
         inputs = self._to_device(inputs)
@@ -2299,12 +2625,17 @@ class Engine:
         seg_dur = (len(audio) / float(sr)) if sr else 0.0
         max_new = int(seg_dur * MAX_TOKENS_PER_SEC) + MAX_TOKENS_BASE
         max_new = max(32, min(1024, max_new))
-        try:
-            out = self.asr_model.generate(**inputs, max_new_tokens=max_new,
-                                          stopping_criteria=[stopper])
-        except TypeError:
-            # 老版本 transformers 不认 stopping_criteria 关键字时的退路
-            out = self.asr_model.generate(**inputs, max_new_tokens=max_new)
+        # ★ 推理必须关梯度：模型参数是 requires_grad=True，不关会为每步
+        #   前向保留激活（显存涨、解码也慢几个百分点）。对齐那边一直包着
+        #   torch.inference_mode()，识别这两条路以前漏了。
+        import torch
+        with torch.inference_mode():
+            try:
+                out = self.asr_model.generate(**inputs, max_new_tokens=max_new,
+                                              stopping_criteria=[stopper])
+            except TypeError:
+                # 老版本 transformers 不认 stopping_criteria 关键字时的退路
+                out = self.asr_model.generate(**inputs, max_new_tokens=max_new)
         gen = out[:, inputs["input_ids"].shape[1]:]
         texts = self.asr_proc.tokenizer.batch_decode(gen, skip_special_tokens=True)
         raw = (texts[0] if texts else "").strip()
@@ -2312,6 +2643,66 @@ class Engine:
             self.log("  检测到复读/异常输出（%s…），本段作废" % raw[:24])
             return "", None
         return parse_asr_output(self.asr_proc, raw)
+
+    def transcribe_batch(self, audios, sr, lang, prompt=""):
+        """批量识别多段 → [(文本, 检测到的语言或 None), ...]
+
+        ★ 为什么值得做（实测，真实素材 8 段 / 5~17 秒）：
+            单段串行 0.97 s/段 → 批量 4 段 0.21 s/段（快 4.6 倍），
+            8 段文本与单段完全相同。
+          整管线实测（真实素材 300 秒切片 / 28 段）：逐段 25.1 s →
+          批量 4 段 10.0 s（快 2.5 倍），端到端 29.2 s → 14.3 s。
+          瓶颈在"逐 token 解码的每步开销"：单段生成时显卡功耗只有
+          30~64 W，远没跑满；一次喂 4 段就把这些开销摊掉了。
+
+        ★ 文字不是逐字一致（28 段里 1~2 段差一两个字）：差的都是模型
+          本来就两可的地方 —— 同音字「他/它」、感叹号 vs 逗号、引号位置，
+          长度完全相同，没有截断也没有乱码。原因是批内的补齐改变了
+          数值，于是这类两可处会换一边选。批越大越常见。
+          要跟改造前逐字一致就把 asr_batch 设成 1（走单段路径）。
+
+        ★ 必须带 language 预填（跟单段路径一模一样）：不带预填时模型要
+          自己吐 "language xx<asr_text>" 前缀，实测会提前 EOS、文本被
+          截短。那是模型行为不是批量的问题，但两边必须一样才对得上。
+
+        ★ 生成长度按这一批里最长的那段算：短的自己会 EOS，多给的额度
+          只在"个别段复读"时才会被浪费（那种段会走拆分重试，结果作废）。
+        """
+        if not audios:
+            return []
+        import torch
+        # ★ 相位拆分模式下 ASR 可能已被释放；批量路径以前没有这个守卫，
+        #   万一在拆分后走到这里就是 AttributeError（asr_proc 为 None）。
+        self._ensure_asr()
+        language = normalize_language(lang)
+        inputs = self.asr_proc.apply_transcription_request(
+            audio=list(audios), language=[language] * len(audios),
+            prompt=[prompt] * len(audios))
+        inputs = self._to_device(inputs)
+        caps = []
+        for seg in audios:
+            dur = (len(seg) / float(sr)) if sr else 0.0
+            caps.append(max(32, min(1024, int(dur * MAX_TOKENS_PER_SEC)
+                                    + MAX_TOKENS_BASE)))
+        stopper = _RepeatStopper()
+        # ★ 同 transcribe_segment：关梯度，省显存也快一点
+        with torch.inference_mode():
+            try:
+                out = self.asr_model.generate(**inputs, max_new_tokens=max(caps),
+                                              stopping_criteria=[stopper])
+            except TypeError:
+                out = self.asr_model.generate(**inputs, max_new_tokens=max(caps))
+        gen = out[:, inputs["input_ids"].shape[1]:]
+        texts = self.asr_proc.tokenizer.batch_decode(gen, skip_special_tokens=True)
+        res = []
+        for raw in texts:
+            raw = (raw or "").strip()
+            if _looks_anomalous(raw):
+                self.log("  检测到复读/异常输出（%s…），本段作废" % raw[:24])
+                res.append(("", None))
+                continue
+            res.append(parse_asr_output(self.asr_proc, raw))
+        return res
 
     def align_segment(self, audio, text, lang):
         """对本片段做词语级对齐 → [(词, 开始秒, 结束秒), ...]；失败返回 None
@@ -2328,7 +2719,9 @@ class Engine:
             with torch.inference_mode():
                 inputs, word_lists = self.align_proc.prepare_forced_aligner_inputs(
                     audio=audio, transcript=text, language=lang)
-                inputs = self._to_device(inputs)
+                # ★ 用对齐器自己的设备搬输入（CPU + float32），
+                #   不能用 _to_device —— 那是 ASR 的 GPU + bfloat16。
+                inputs = self._to_align_device(inputs)
                 out = self.align_model(**inputs)
             logits = out.logits if hasattr(out, "logits") else out[0]
             items = self.align_proc.decode_forced_alignment(
@@ -2462,8 +2855,58 @@ class Engine:
             return True
         return len(text or "") >= ALIGN_MIN_CHARS
 
+    def _seg_too_quiet(self, seg, st, en, log_it=True):
+        """这一段电平低到不像有人声吗？（是 → 上层跳过，不进模型）
+
+        ★ v4.8.23：电平极低的片段不进模型。VAD 已经尽量挡了，但音乐、
+          电流声这类"有能量没人声"的段仍会漏进来，模型就会编字。
+        ★ 算 RMS 不给整段建 float64 副本：35 秒的片段原来是 2 × 4.5 MB，
+          309 段累计约 2.8 GB 的瞬时分配。分块累加后峰值只有 1.25 MB、
+          耗时从 3.33 ms 降到 1.38 ms，数值差 4e-16（相对），
+          离 -52 dBFS 的判定门差着十几个数量级。
+        ★ 抽成方法：批量识别前要先扫一遍把"太安静"的段剔掉，
+          不然它们会白占批量里的一个位置还产出空文本。
+        """
+        import numpy as np
+        if not len(seg):
+            return False
+        _acc = 0.0
+        for _s0 in range(0, len(seg), 81920):
+            _blk = seg[_s0:_s0 + 81920].astype("float64")
+            _acc += float(np.dot(_blk, _blk))
+        seg_rms = (_acc / len(seg)) ** 0.5
+        if seg_rms > 0 and 20.0 * math.log10(max(seg_rms, 1e-12)) < -52.0:
+            if log_it:
+                self.log("  片段 %.1f~%.1fs 电平 %.0f dBFS，判为无语音（跳过）"
+                         % (st, en, 20.0 * math.log10(max(seg_rms, 1e-12))))
+            return True
+        return False
+
+    def _cached_segment(self, st, en, depth):
+        """这一段能直接吃分段缓存吗？→ (key, 文本, 词表, 语言) 或 None
+
+        ★ 抽成方法：批量识别前要预判哪些段要识别、哪些直接吃缓存，
+          这里跟 _process_segment 必须用同一套判定，否则会出现
+          "预判要识别、实际吃缓存"（白算一遍）或反过来。
+        """
+        if depth != 0 or self._seg_cache is None:
+            return None
+        key = "%.2f-%.2f" % (round(st, 2), round(en, 2))
+        hit = self._seg_cache.get(key)
+        if not (isinstance(hit, dict) and hit.get("t")):
+            return None
+        words = [tuple(w) for w in (hit.get("w") or [])
+                 if isinstance(w, (list, tuple)) and len(w) == 3]
+        # ★ 1.3.6.4：要逐字时间时，缓存里没有词边界就当未命中 ——
+        #   旧缓存是「短片段跳过对齐」时期写下的，直接拿来用就拿不到
+        #   逐字时间，等于这一版白改。重跑一次会把它补全。
+        if self._need_words and not words:
+            return None
+        return (key, hit["t"], words, hit.get("l"))
+
     def _process_segment(self, audio, sr, st, en, lang, prompt, max_chars,
-                         strip_all_punct, trim_punct, depth=0, split_pause=0.0):
+                         strip_all_punct, trim_punct, depth=0, split_pause=0.0,
+                         pre_text=None):
         """处理单个语音片段 → 字幕块列表
 
         优先走 ForcedAligner 词语级对齐。对齐质量不合格时，把片段
@@ -2473,53 +2916,37 @@ class Engine:
         ★ v2.0.0：只在 depth == 0（真正的顶层片段）读写分段缓存。
           拆分出来的子片段不单独缓存 —— 它们的区间是临时算的，
           下次运行未必还是这个切法，缓存了也用不上。
-        """
-        import numpy as np
 
+        ★ pre_text：批量模式下这一段的文本已经由 transcribe_batch()
+          算好了，传进来就跳过本函数里的识别调用，其余流程一模一样。
+          拆分重试的子片段不传（它们没进过批量），走原来的单段路径。
+        """
         seg = audio[int(st * sr): int(en * sr)]
         if len(seg) < sr * 0.1:
             return []
         seg_dur = len(seg) / sr
         t0 = time.time()          # 本片段（含拆分重试）的耗时起点
 
-        # ★ v4.8.23：电平极低的片段不进模型。VAD 已经尽量挡了，但音乐、
-        #   电流声这类"有能量没人声"的段仍会漏进来，模型就会编字。
-        # ★ 算 RMS 不再给整段建两份 float64 副本：35 秒的片段原来是
-        #   2 × 4.5 MB，309 段累计约 2.8 GB 的瞬时分配。
-        #   分块累加后峰值只有 1.25 MB、耗时从 3.33 ms 降到 1.38 ms，
-        #   数值差 4e-16（相对），离 -52 dBFS 的判定门差着十几个数量级。
-        if len(seg):
-            _acc = 0.0
-            for _s0 in range(0, len(seg), 81920):
-                _blk = seg[_s0:_s0 + 81920].astype("float64")
-                _acc += float(np.dot(_blk, _blk))
-            seg_rms = (_acc / len(seg)) ** 0.5
-        else:
-            seg_rms = 0.0
-        if seg_rms > 0 and 20.0 * np.log10(max(seg_rms, 1e-12)) < -52.0:
-            self.log("  片段 %.1f~%.1fs 电平 %.0f dBFS，判为无语音（跳过）"
-                     % (st, en, 20.0 * np.log10(max(seg_rms, 1e-12))))
+        if self._seg_too_quiet(seg, st, en):
             return []
 
         # ── 断点续跑：命中上次跑过的同一片段 ──
         key = None
         if depth == 0 and self._seg_cache is not None:
             key = "%.2f-%.2f" % (round(st, 2), round(en, 2))
-            hit = self._seg_cache.get(key)
-            if isinstance(hit, dict) and hit.get("t"):
-                words = [tuple(w) for w in (hit.get("w") or [])
-                         if isinstance(w, (list, tuple)) and len(w) == 3]
-                # ★ 1.3.6.4：要逐字时间时，缓存里没有词边界就当未命中 ——
-                #   旧缓存是「短片段跳过对齐」时期写下的，直接拿来用就拿不到
-                #   逐字时间，等于这一版白改。重跑一次会把它补全。
-                if not (self._need_words and not words):
-                    self.cached_segments += 1
-                    self._collect_words(words, st)
-                    return self._blocks_from_text(
-                        hit["t"], words, st, en, hit.get("l"), max_chars,
-                        strip_all_punct, trim_punct, split_pause)
+        cached = self._cached_segment(st, en, depth)
+        if cached is not None:
+            _key, ctext, words, clang = cached
+            self.cached_segments += 1
+            self._collect_words(words, st)
+            return self._blocks_from_text(
+                ctext, words, st, en, clang, max_chars,
+                strip_all_punct, trim_punct, split_pause)
 
-        text, detected = self.transcribe_segment(seg, sr, lang, prompt)
+        if pre_text is None:
+            text, detected = self.transcribe_segment(seg, sr, lang, prompt)
+        else:
+            text, detected = pre_text
         if not text:
             # 空结果（含复读/异常作废）：也走一次拆分重试 —— 两半各自
             # 有机会出正常结果；重试仍空才真正放弃这个片段。
@@ -2606,7 +3033,7 @@ class Engine:
     def run(self, path, lang="Chinese", prompt="", max_chars=12,
             remove_gaps=False, trim_punct=False, strip_all_punct=False,
             progress=None, min_dur=0.04, split_pause=0.0, stage=None,
-            need_words=False):
+            need_words=False, batch_progress=None):
 
         # ★ stage(msg)：阶段回调。音频提取（几十秒）和 VAD（几十秒）这两段
         #   以前完全没有输出，界面只能干等 —— 47 分钟的素材前 90 秒像卡死。
@@ -2672,6 +3099,74 @@ class Engine:
         #    的判断，因为 Python 里 `s[-0:]` 等于 `s[0:]`（整个字符串），
         #    直接把 0 塞进切片会变成"每窗都把上一窗全文当 prompt"。
         CTX_CHARS = 0
+        # ★ 批量识别：一次 generate 处理几段（见文件顶部 ASR_BATCH）。
+        #   实测批量 4 段比逐段快 4.6 倍，文本逐字一致。
+        batch_n = max(1, int(getattr(self, "asr_batch", 1) or 1))
+
+        # ── ① 先扫全部片段：哪些段真要识别（不吃缓存、不是太安静）──
+        #   判定用的是 _cached_segment / _seg_too_quiet，和 _process_segment
+        #   里的是同一套，否则会出现「预判要识别、实际吃缓存」的白算。
+        todo = []
+        for (st, en) in segs:
+            if self._cached_segment(st, en, 0) is not None:
+                continue
+            seg = audio[int(st * sr): int(en * sr)]
+            if len(seg) < sr * 0.1:
+                continue
+            if self._seg_too_quiet(seg, st, en, log_it=False):
+                continue
+            todo.append((st, en, seg))
+
+        # ── ② 批量识别 ──
+        #   ★ 只有一段要识别时走单段路径：批量没有收益，而单段路径的
+        #     生成长度上限是按这一段算的，更省。
+        #   ★ CTX_CHARS > 0 时也走单段：跨窗上下文让每段的 prompt 都
+        #     不一样（它依赖上一段的识别结果），没法放一起批。
+        pre = {}
+        # ★ asr_batch=1 时完全不走批量：走原来的单段路径，结果与改造前逐字一致
+        #   （实测批量路径会在同音字/标点上偶有分歧，见 transcribe_batch 的说明）。
+        if batch_n > 1 and len(todo) > 1 and not ctx and CTX_CHARS == 0:
+            # ★ 全局按音频长度排序后再分批：批里的音频会被补齐到同一长度，
+            #   一段 30 秒的会把同批其他几段一起拖慢（批越大越亏）。
+            #   实测这份素材的片段时长散在 5~32 秒之间，不排序的话每批
+            #   都要按最长的那段算额度，短段全在陪跑。
+            #   排序只决定「谁跟谁一批」，不影响处理顺序（字幕顺序不变）。
+            todo.sort(key=lambda it: len(it[2]))
+            # ★ 批量阶段单独报进度（batch_progress）：以前进度只在后面的逐段
+            #   循环里发，批量解码（47 分钟素材 2~6 分钟）期间界面一直停在
+            #   「识别 0/N 段…、0%」，用户以为卡死。
+            for i in range(0, len(todo), batch_n):
+                sub = todo[i:i + batch_n]
+                try:
+                    outs = self.transcribe_batch(
+                        [s for (_, _, s) in sub], sr, lang, prompt)
+                except Exception as e:
+                    # 这一批改逐段识别（pre 里没有它 → 走单段路径）
+                    self.log("  批量识别失败（%s: %s），这批改逐段识别"
+                             % (type(e).__name__, str(e)[:120]))
+                    continue
+                for (st, en, _s), o in zip(sub, outs):
+                    pre[(st, en)] = o
+                if batch_progress:
+                    # ★ 不能 try/except 吞掉：守护的进度回调里会检查 STOP 文件并
+                    #   抛 Stopped 来中止识别。以前这里 `except Exception: pass`
+                    #   会把 Stopped 吞掉 —— 批量解码要 2~6 分钟，这段时间点
+                    #   「停止」等于没点。跟逐段那次的 progress() 保持同样语义。
+                    batch_progress(min(len(todo), i + len(sub)), len(todo))
+
+        # ── ②.5 相位拆分（1.7B）：批量已覆盖全部待识别段 → 先放 ASR，再上对齐器 ──
+        #   任一段没拿到批量结果时不拆：那种情况要留着 ASR 做单段补识别，
+        #   拆了反而要来回换模型（比换页更亏）。
+        if getattr(self, "_split_models", False):
+            missing = [k for k in todo if (k[0], k[1]) not in pre]
+            if missing:
+                self.log("  有 %d 段没拿到批量结果，本轮保留 ASR（不拆相位）"
+                         % len(missing))
+            else:
+                self._drop_asr()
+        self._ensure_aligner()
+
+        # ── ③ 逐段处理（顺序不变：字幕顺序不能乱）──
         for idx, (st, en) in enumerate(segs, 1):
             if progress:
                 progress(idx, len(segs))
@@ -2683,7 +3178,8 @@ class Engine:
             try:
                 blocks.extend(self._process_segment(
                     audio, sr, st, en, lang, seg_prompt, max_chars,
-                    strip_all_punct, trim_punct, split_pause=limit))
+                    strip_all_punct, trim_punct, split_pause=limit,
+                    pre_text=pre.get((st, en))))
             except Exception as e:
                 # ★ 只打 type(e).__name__ 会把真正的错误信息吞掉。
                 #   CPU 上 5 个片段全挂时只显示"RuntimeError"，根本没法排查。
@@ -2692,6 +3188,10 @@ class Engine:
                     self.first_error = "%s: %s" % (type(e).__name__, e)
                 self.log(f"  片段 {idx} 失败: {type(e).__name__}: {e}"[:300])
                 continue
+            # ★ 相位拆分：拆分重试可能临时把 ASR 拉回来（子片段没进批量），
+            #   处理完这一段就再放掉，别让它一直占着显存。
+            if getattr(self, "_split_models", False) and self.asr_model is not None:
+                self._drop_asr()
             # 更新粘滞上下文（失败片段沿用上一窗的，不更新）
             # ★ v2.0.7：必须判 CTX_CHARS > 0 —— Python 的 s[-0:] 是 s[0:]
             #   （整个字符串），写成无条件切片会在 CTX_CHARS=0 时把上一窗

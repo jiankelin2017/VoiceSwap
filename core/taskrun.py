@@ -150,7 +150,8 @@ class _Pause(object):
     def __enter__(self):
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
-            io.open(PAUSE_FILE, "w", encoding="utf-8").write(str(os.getpid()))
+            with io.open(PAUSE_FILE, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
         except OSError:
             pass
         idle = _wait_idle()
@@ -171,7 +172,8 @@ class _Pause(object):
 def _cues_of(srt):
     """数 srt 里有多少条（空行分隔的块里，第 2 行是时间码那种）。"""
     try:
-        raw = io.open(srt, encoding="utf-8-sig").read()
+        with io.open(srt, encoding="utf-8-sig") as f:
+            raw = f.read()
     except OSError:
         return 0
     n = 0
@@ -185,7 +187,8 @@ def _cues_of(srt):
 def _media_of(srt):
     """伴生文件里的 source 才是素材真名（22.srt 的素材可能叫 22.mp4）。"""
     try:
-        d = json.load(io.open(srt + ".speakers.json", encoding="utf-8"))
+        with io.open(srt + ".speakers.json", encoding="utf-8") as f:
+            d = json.load(f)
         src = str(d.get("source") or "").strip()
         if src:
             return src
@@ -560,6 +563,60 @@ def do_aicfg():
     return 0
 
 
+def _ai_err(e, limit=140):
+    """把接口异常压成一行：HTTP 4xx/5xx 只留状态码 + 常见原因 + 服务端理由。
+
+    ★ 以前直接把 str(e) 塞进面板提示 —— urllib 的 HTTPError 字符串是
+      "HTTP Error 401: Unauthorized"，而服务端返回的整段 JSON（含 Key 尾号）
+      会跟着 exception 的 read() 内容一起上屏，一屏塞满还带敏感片段。
+    """
+    import json as _json
+    import re as _re
+    try:
+        import urllib.error as _ue
+    except Exception:
+        _ue = None
+
+    def _detail(raw):
+        try:
+            j = _json.loads(raw)
+            return str(((j.get("error") or {}).get("message")
+                        or j.get("message") or "")).strip()
+        except Exception:
+            return ""
+
+    def _fmt(code, reason, detail):
+        tip = {401: "（Key 无效或没权限）", 403: "（Key 没权限）",
+               404: "（接口地址或模型名不对）", 429: "（限流或余额不足）"}.get(code, "")
+        detail = _re.sub(r"sk-[A-Za-z0-9_\-]{4,}", "sk-***", detail or "")
+        detail = _re.sub(r"\s*\(request_id:[^)]*\)", "", detail).strip()
+        head = "HTTP %s" % code
+        if reason:
+            head += " " + reason
+        return (head + tip + ("：" + detail if detail else ""))[:limit]
+
+    if _ue is not None and isinstance(e, _ue.HTTPError):
+        detail = ""
+        try:
+            detail = _detail(e.read().decode("utf-8", "replace"))
+        except Exception:
+            pass
+        return _fmt(getattr(e, "code", 0), str(getattr(e, "reason", "") or ""), detail)
+
+    # ★ aifix._post 会把 HTTPError 包成 RuntimeError("HTTP 401 {…}")，
+    #   所以这里也要认这种字符串形态，否则整段 JSON 照样上屏。
+    txt = str(e) or type(e).__name__
+    m = _re.match(r"^HTTP\s+(\d{3})\s*(.*)$", txt, _re.S)
+    if m:
+        code = int(m.group(1))
+        rest = m.group(2).strip()
+        detail = _detail(rest) or rest[:80]
+        return _fmt(code, "", detail)
+    if "timed out" in txt.lower():
+        txt = "超时（网络或代理太慢）"
+    return txt[:limit]
+
+
 def do_aitest():
     """发一条最小请求，验 key 和连通性。超时压到 15 秒，不让人干等。"""
     _pub("running", "正在测试接口…")
@@ -577,7 +634,7 @@ def do_aitest():
     try:
         r = aifix._post(cfg, "1|你好世界")
     except Exception as e:
-        _pub("error", "连不上：%s" % e)
+        _pub("error", "接口不通：%s" % _ai_err(e))
         return 1
     dt = time.time() - t0
     if not str(r or "").strip():
