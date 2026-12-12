@@ -47,6 +47,7 @@ class FakeTL(object):
 
     def __init__(self, names=None, items=None):
         self.names = list(names or ["VoiceSwap"])
+        self.start_frame = 0
         self.items = {}
         for i, v in enumerate(items or [[]], 1):
             self.items[i] = list(v)
@@ -57,6 +58,7 @@ class FakeTL(object):
         self.moved = None
         self.delete_fails = False
         self.delete_noop = False
+        self.move_fails = False
 
     def _rec(self, what):
         self.log.append(what)
@@ -98,6 +100,9 @@ class FakeTL(object):
     def GetStartTimecode(self):
         return "01:00:00:00"
 
+    def GetStartFrame(self):
+        return self.start_frame
+
     def SetCurrentTimecode(self, tc):
         self._rec("SetCurrentTimecode")
 
@@ -107,7 +112,7 @@ class FakeTL(object):
     def MoveItems(self, items, d):
         self._rec("MoveItems")
         self.moved = d
-        return True
+        return not self.move_fails
 
 
 class FakeMP(object):
@@ -206,6 +211,30 @@ def t_land(fails, tmp):
         fails.append("没有 VoiceSwap 轨时没有新建：track=%r" % res.get("track"))
     if tl.names[1] != LAND.TRACK_NAME:
         fails.append("新建的轨没有命名为 VoiceSwap：%r" % tl.names)
+
+    # ── ⑥ 非零时间线起点：落点必须是「起点 + SRT 首条」 ──
+    tl = FakeTL(names=["VoiceSwap"])
+    tl.start_frame = 90000
+    if LAND.absolute_first_frame(tl, 12) != 90012:
+        fails.append("非零起点没有加时间线起点：%r"
+                     % LAND.absolute_first_frame(tl, 12))
+    tl.start_frame = 0
+    if LAND.absolute_first_frame(tl, 12) != 12:
+        fails.append("零起点被多加/少加：%r"
+                     % LAND.absolute_first_frame(tl, 12))
+
+    # ── ⑦ 平移失败不能报成成功 ──
+    class MP100(FakeMP):
+        def AppendToTimeline(self, items):
+            lst = self.tl.items.setdefault(1, [])
+            lst.append(FakeItem(100))
+            return [object()]
+
+    tl = FakeTL(names=["VoiceSwap"])
+    tl.move_fails = True
+    res = LAND.land(MP100(tl), tl, srt, first_frame=0, expect=1)
+    if res.get("shift_ok") is not False or not res.get("shift_err"):
+        fails.append("MoveItems 失败没有报出来：%r" % res)
 
 
 def t_retime(fails, tmp):

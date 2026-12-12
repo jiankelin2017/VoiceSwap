@@ -41,3 +41,7 @@ desktop.ini
 # 验证脚本的中间产物（可重新生成，别进 git）
 tools/*.json
 tools/ours_out/
+
+# 2026-12-13 PoC 的媒体与结果（可重新生成）
+tools/poc_20261213/out/
+tools/poc_20261213/media/

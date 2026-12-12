@@ -79,13 +79,16 @@ def main():
         log("已写出：%s（%d 条）" % (out, n))
 
     if args.land and not args.dry_run:
-        rl = LAND.land(mp, tl, out, first_frame=rec[0][0], log=log,
+        first_frame = LAND.absolute_first_frame(tl, rec[0][0])
+        rl = LAND.land(mp, tl, out, first_frame=first_frame, log=log,
                       expect=len(rec))
         if rl.get("ok"):
             log("已落轨：S%d 共 %d 条" % (rl["track"], rl["total"]))
             if rl.get("short"):
                 log("⚠ 丢了 %d 条（Resolve 吞掉了零长/重叠的条目）"
                     % rl["short"])
+            if rl.get("shift_err"):
+                log("⚠ " + rl["shift_err"])
         else:
             log("落轨失败：%s" % rl.get("err"))
             return 6

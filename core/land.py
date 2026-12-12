@@ -25,6 +25,24 @@ if HERE not in sys.path:
 TRACK_NAME = "VoiceSwap"
 
 
+def absolute_first_frame(tl, cue_first=0):
+    """SRT 是 0 基的；时间线起点非 0 时要加上 Timeline.GetStartFrame()。
+
+    ★ 2026-12-13 真机测得：01:00:00:00 的时间线上，AppendToTimeline 可能把
+      SRT 追加到时间线末尾（90000+300+12），也可能落在起点+12；不管哪种，
+      最后都要把首条搬到「时间线起点 + SRT 首条」这个绝对帧上，否则字幕
+      会整体偏一小时。调用方传 first_frame 时也必须是绝对帧。
+    """
+    try:
+        base = int(tl.GetStartFrame() or 0)
+    except Exception:
+        base = 0
+    try:
+        return base + int(cue_first or 0)
+    except (TypeError, ValueError):
+        return base
+
+
 def _sub_tracks(tl):
     try:
         return tl.GetTrackCount("subtitle") or 0
@@ -149,21 +167,36 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
             log("[land] ⚠ SRT %d 条 → 落轨 %d 条，丢了 %d 条"
                 % (expect, out["total"], out["short"]))
 
-        # 落点校正：首条不在 first_frame 就整体平移
+        # 落点校正：首条不在 first_frame 就整体平移（first_frame 是绝对帧）
+        out["expected_first"] = int(first_frame)
         items = tl.GetItemListInTrack("subtitle", target) or []
         if items:
             first = int(round(float(items[0].GetStart())))
             if abs(first - first_frame) > 2:
+                moved = False
                 try:
-                    moved = tl.MoveItems(items, {"startFrame": first_frame})
+                    moved = bool(tl.MoveItems(items, {"startFrame": first_frame}))
                     log("[land] 落点偏移 %d 帧，整体平移到 %d：%s"
-                        % (first, first_frame, moved))
+                        % (first - first_frame, first_frame, moved))
                 except Exception as e:
                     log("[land] 平移失败（字幕会整体偏移 %d 帧）：%s" % (first, e))
+                if not moved:
+                    out["shift_err"] = ("MoveItems 到 %d 失败，字幕仍在 %d"
+                                        % (first_frame, first))
                 items = tl.GetItemListInTrack("subtitle", target) or []
-                if items:
-                    out["shifted_to"] = int(round(float(items[0].GetStart())))
                 out["total"] = len(items)
+            if items:
+                actual = int(round(float(items[0].GetStart())))
+                out["first"] = actual
+                out["shift_ok"] = abs(actual - int(first_frame)) <= 2
+                if not out["shift_ok"] and not out.get("shift_err"):
+                    out["shift_err"] = ("落点仍偏 %d 帧（期望 %d，实际 %d）"
+                                        % (actual - int(first_frame),
+                                           int(first_frame), actual))
+                if out["shift_ok"]:
+                    out["shifted_to"] = actual
+                if out.get("shift_err"):
+                    log("[land] ⚠ " + out["shift_err"])
     finally:
         # 还原其它轨的启用状态（目标轨保持启用）
         for i, v in before.items():
