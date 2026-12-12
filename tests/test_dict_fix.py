@@ -63,33 +63,33 @@ def main():
     d = tempfile.mkdtemp()
     dp = os.path.join(d, "dict.txt")
     io.open(dp, "w", encoding="utf-8").write(
-        "# 注释\n某错字 = 某药材\n呃=\n某药=某药材X\n")
+        "# 注释\n示例甲 = 文本乙\n呃=\n示例 = 文本丙\n")
     rules = textfix.load(dp)
     ok(len(rules) == 3, "读到 3 条规则（实际 %d）" % len(rules))
-    blocks = [(0.0, 2.0, "某错字的功效"), (2.0, 4.0, "呃，这个某药")]
+    blocks = [(0.0, 2.0, "示例甲的效果"), (2.0, 4.0, "呃，这个示例")]
     new, tally = textfix.apply_blocks(blocks, rules)
     ok([b[0] for b in new] == [0.0, 2.0] and [b[1] for b in new] == [2.0, 4.0],
        "时间轴原样：%s" % [(b[0], b[1]) for b in new])
-    ok(new[0][2] == "某药材的功效", "某错字 → 某药材：%s" % new[0][2])
-    ok(new[1][2] == "，这个某药材X", "删词 + 长词优先：%s" % new[1][2])
+    ok(new[0][2] == "文本乙的效果", "示例甲 → 文本乙：%s" % new[0][2])
+    ok(new[1][2] == "，这个文本丙", "删词 + 长词优先：%s" % new[1][2])
 
     print("② 词典改一次不重跑 ASR：签名变、基础签名不变")
     b1 = statefile.base_sig({"chars": 14, "strip_punct": True})
     d1 = textfix.sig(dp)
     time.sleep(1.1)
-    io.open(dp, "a", encoding="utf-8").write("气聚在盛 = 气聚在肾\n")
+    io.open(dp, "a", encoding="utf-8").write("旧写法 = 新写法\n")
     os.utime(dp, None)
     ok(statefile.base_sig({"chars": 14, "strip_punct": True}) == b1,
        "识别风格签名没变（缓存还能用）")
     ok(textfix.sig(dp) != d1, "词典签名变了（%s → %s）" % (d1, textfix.sig(dp)))
     ok(statefile.sig({"chars": 14, "strip_punct": True}) != b1,
        "状态签名带上了词典部分")
-    ok(textfix.load(dp).apply("气聚在盛")[0] == "气聚在肾", "新规则立刻生效")
+    ok(textfix.load(dp).apply("旧写法")[0] == "新写法", "新规则立刻生效")
 
     print("③ 导回字幕刷新指纹后，守护认为「已替换」")
     mp4 = os.path.join(d, "22.mp4")
     io.open(mp4, "wb").write(b"0" * 1024)
-    doc = doc_of("这个某药材呢在过去啊主要是救急")
+    doc = doc_of("这个示例呢在过去啊主要是备份")
     fp, n = statefile.fp(doc)
     cfg = statefile.load_cfg()
     statefile.save(mp4, fp, n, statefile.sig(cfg), job_seq=7)
@@ -122,21 +122,21 @@ def main():
     gp = os.path.join(d, "grouped.txt")
     io.open(gp, "w", encoding="utf-8").write(
         "通用错误 = 通用正确\n"
-        "[医药]\n"
-        "生麦盐 = 参麦饮\n"
-        "[政务]\n"
-        "政府专办 = 政府专卖\n")
+        "[分组甲]\n"
+        "写法甲 = 读法甲\n"
+        "[分组乙]\n"
+        "写法乙 = 读法乙\n")
     allr = textfix.load(gp)
     ok(len(allr) == 3, "不选分组时三条都生效（实际 %d）" % len(allr))
-    ok("医药" in allr.groups and "政务" in allr.groups,
+    ok("分组甲" in allr.groups and "分组乙" in allr.groups,
        "分组被识别出来：%s" % allr.groups)
-    med = textfix.load(gp, ["医药"])
-    ok(len(med) == 2, "选医药时 默认+医药 两条（实际 %d）" % len(med))
-    ok(med.apply("通用错误 生麦盐 政府专办")[0] == "通用正确 参麦饮 政府专办",
+    med = textfix.load(gp, ["分组甲"])
+    ok(len(med) == 2, "选分组甲时 默认+分组甲 两条（实际 %d）" % len(med))
+    ok(med.apply("通用错误 写法甲 写法乙")[0] == "通用正确 读法甲 写法乙",
        "默认组仍然生效、未选分组不生效")
-    ok(textfix.sig(gp) != textfix.sig(gp, ["医药"]),
+    ok(textfix.sig(gp) != textfix.sig(gp, ["分组甲"]),
        "切换分组会让词典签名变化（触发重做）")
-    ok(statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": ["医药"]})
+    ok(statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": ["分组甲"]})
        != statefile.sig({"chars": 14, "strip_punct": True, "dict_groups": []}),
        "状态指纹带上了分组选择")
     ok(len(textfix.load(gp, [])) == 3, "空列表 = 全部启用（向后兼容）")

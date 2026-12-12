@@ -77,8 +77,8 @@ def main():
         sig = daemon._cfg_sig(cfg)
 
         # 我们写完的样子：两段，各一个字幕块
-        wrote = doc(seg("这个某药材呢在过去", "00:00:01:00", "00:00:03:00"),
-                    seg("主要是救急", "00:00:03:00", "00:00:05:00", "Speaker 2"))
+        wrote = doc(seg("这个示例甲呢在过去", "00:00:01:00", "00:00:03:00"),
+                    seg("主要是备份", "00:00:03:00", "00:00:05:00", "Speaker 2"))
         fp0, n0 = statefile.fp(wrote)
         statefile.save(mp4, fp0, n0, sig, job_seq=5, struct_value=statefile.struct(wrote))
         st = statefile.load(mp4)
@@ -90,7 +90,7 @@ def main():
                               "text": "这个示例"},
                              {"start": "00:00:02:00", "end": "00:00:03:00",
                               "text": "呢在过去"}]),
-                     seg("主要是救急", "00:00:03:00", "00:00:05:00", "Speaker 2"))
+                     seg("主要是备份", "00:00:03:00", "00:00:05:00", "Speaker 2"))
         need, why = daemon._needs_work(FakeMedia(edited), mp4, sig, job_seq=99)
         ok(not need, "不重做（%s）" % why)
         ok("人工" in why, "理由说得清：%s" % why)
@@ -104,14 +104,14 @@ def main():
         ok(not need and why == "已替换", "判定：%s（%s）" % (need, why))
 
         print("③ 官方重新转录了：段边界变了 → 必须重做")
-        retrans = doc(seg("这个某药材呢在过去主要是救急", "00:00:00:12", "00:00:05:00"),
+        retrans = doc(seg("这个示例甲呢在过去主要是备份", "00:00:00:12", "00:00:05:00"),
                       seg("(…)", "00:00:05:00", "00:00:06:00"))
         need, why = daemon._needs_work(FakeMedia(retrans), mp4, sig, job_seq=99,
                                        fresh_secs=0)
         ok(need, "要重做（%s）" % why)
 
         print("④ 段数被官方改了（合并/拆分）→ 也要重做")
-        merged = doc(seg("这个某药材呢在过去主要是救急", "00:00:01:00", "00:00:05:00"))
+        merged = doc(seg("这个示例甲呢在过去主要是备份", "00:00:01:00", "00:00:05:00"))
         need, why = daemon._needs_work(FakeMedia(merged), mp4, sig, job_seq=99,
                                        fresh_secs=0)
         ok(need, "要重做（%s）" % why)

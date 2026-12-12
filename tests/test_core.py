@@ -159,7 +159,7 @@ def main():
             os.remove(res["backup"])
 
         # ★ 备份只写一次：bak 已存在时不许被我们下一轮的输出覆盖。
-        #   国参传奇的官方原文就是这么丢的 —— 第二次运行时「备份」到的是
+        #   某个素材的官方原文就是这么丢的 —— 第二次运行时「备份」到的是
         #   我们上一轮写进去的文字。
         bak = tmp + ".transcription.bak.json"
         sentinel = '{"segments":[{"text":"官方原文"}]}'

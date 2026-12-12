@@ -55,7 +55,7 @@ for t in YES:
 for t in NO:
     check("有声：%r" % (t,), CA.is_placeholder(t) is False)
 
-print("\n[2] 结构不可用（国参传奇形状）→ 一个字都不写")
+print("\n[2] 结构不可用（词槽严重不足的形状）→ 一个字都不写")
 bad = [{"start": CA.s2tc(0, FPS), "end": CA.s2tc(212, FPS),
         "text": "啊" * 228,
         "words": [{"start": CA.s2tc(0, FPS), "end": CA.s2tc(70, FPS), "text": "啊"},

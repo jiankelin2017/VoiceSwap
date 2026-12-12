@@ -47,7 +47,7 @@ def ok(cond, msg):
 
 SRT = """1
 00:00:00,000 --> 00:00:02,000
-某错字的功效
+示例甲的效果
 
 2
 00:00:02,000 --> 00:00:04,000
@@ -55,7 +55,7 @@ SRT = """1
 
 3
 00:00:04,000 --> 00:00:06,000
-示例文本
+无关文本
 """
 
 
@@ -88,7 +88,7 @@ def main():
         _last_backup = io.open(taskrun.LAST_TXT, "rb").read()
     _txtf = os.path.join(tmp, "22.txt")
     # 清单行数要和字幕条数一致（3 条），否则导回先报「条数对不上」
-    io.open(_txtf, "w", encoding="utf-8").write("某错字的功效\n（…）\n示例文本\n")
+    io.open(_txtf, "w", encoding="utf-8").write("示例甲的效果\n（…）\n无关文本\n")
     _sd = os.path.dirname(taskrun.LAST_TXT)
     if not os.path.isdir(_sd):
         os.makedirs(_sd)
@@ -110,7 +110,7 @@ def main():
        "未知命令返回 2 并写原因")
 
     print("⑤ AI 校正：该放弃的时候一定放弃")
-    blocks = [(0.0, 2.0, "某错字补气"), (2.0, 4.0, "(...)"), (4.0, 6.0, "示例文本")]
+    blocks = [(0.0, 2.0, "示例甲补全"), (2.0, 4.0, "(...)"), (4.0, 6.0, "无关文本")]
     real = aifix.load_cfg
     aifix.load_cfg = lambda: {"api_key": "", "base_url": "http://x/v1", "model": "m"}
     out, rep = aifix.fix_blocks(blocks, {})
@@ -139,11 +139,11 @@ def main():
         got = {}
         for line in u.splitlines():
             i, t = line.split("|", 1)
-            got[i] = t.replace("某错字", "某药材")
+            got[i] = t.replace("示例甲", "示例乙")
         return json.dumps(got, ensure_ascii=False)
     aifix._post = good
     out, rep = aifix.fix_blocks(blocks, {"strip_punct": True})
-    ok([t for _s, _e, t in out] == ["某药材补气", "(...)", "示例文本"],
+    ok([t for _s, _e, t in out] == ["示例乙补全", "(...)", "无关文本"],
        "只改该改的那条：%s" % [t for _s, _e, t in out])
     ok([(s, e) for s, e, _t in out] == [(s, e) for s, e, _t in blocks],
        "时间轴一点没动")

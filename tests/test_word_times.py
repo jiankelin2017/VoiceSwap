@@ -3,7 +3,7 @@
 
 背景
 ----
-1.3.6.3 解决了「粗剪粒度」：每词 2 字，选中「养生」只剪 0.4 秒。但词的时间
+1.3.6.3 解决了「粗剪粒度」：每词 2 字，选中「测试」只剪 0.4 秒。但词的时间
 还是「官方词槽 → 我们的字」等比换算 + 吸附，误差 0.2~0.4 秒，表现就是
 用户说的「个别字幕和下面的时间轴对不上」。
 
@@ -51,9 +51,9 @@ def s(t):
 
 
 print("[1] attach_words：按文字对位，转成块内相对时间")
-blocks = [(0.0, 2.0, "示例既是"), (2.0, 4.0, "治病的")]
+blocks = [(0.0, 2.0, "示例既是"), (2.0, 4.0, "处理的")]
 wabs = [("示例", 0.0, 0.7), ("既是", 0.7, 1.5),
-        ("治病", 2.0, 2.8), ("的", 2.8, 3.2)]
+        ("处理", 2.0, 2.8), ("的", 2.8, 3.2)]
 our = CA.attach_words(blocks, wabs)
 check("块数不变", len(our) == 2, str(len(our)))
 check("每块都是 4 元组", all(len(x) == 4 for x in our))
@@ -118,19 +118,19 @@ check("没有词时间 → None（不返回假时间）",
       CA._seg_char_times(0.0, 2.0, "示例", [], True) is None)
 
 print("\n[6] _word_spans：有 our_times（边界数组）就用真实边界，不吸附")
-TEXT = "示例既是治病的"
+TEXT = "示例既是处理的"
 # 边界时间（长度 = 7 字 + 1）：
 #   示例 b0~b2 = 0.0/0.4/0.8（b2 被下一个词的起点 1.0 取代，中间有 0.2s 停顿）
-#   既是 b2~b4 = 1.0/1.2/1.4  治病的 b4~b7 = 1.5/1.67/1.83/2.0
+#   既是 b2~b4 = 1.0/1.2/1.4  处理的 b4~b7 = 1.5/1.67/1.83/2.0
 ct = [0.0, 0.4, 1.0, 1.2, 1.5, 1.667, 1.833, 2.0]
 ws = CA._word_spans(TEXT, FPS, tc(0.0), tc(2.0), words=None, our_times=ct)
 check("词不为空", len(ws) > 0, str(len(ws)))
 check("拼接不变", "".join(w["text"] for w in ws) == TEXT,
       "".join(w["text"] for w in ws))
-check("「治病」整词没被劈开", any("治病" in w["text"] for w in ws),
+check("「处理」整词没被劈开", any("处理" in w["text"] for w in ws),
       str([w["text"] for w in ws]))
-zhi = [w for w in ws if "治病" in w["text"]][0]
-check("「治病」起点 = 边界 1.50s（精确，不是中点插值 0.90）",
+zhi = [w for w in ws if "处理" in w["text"]][0]
+check("「处理」起点 = 边界 1.50s（精确，不是中点插值 0.90）",
       abs(s(zhi["start"]) - 1.50) < 0.05, "%.2f vs 1.50" % s(zhi["start"]))
 ji = [w for w in ws if w["text"] == "既"][0]
 check("「既」起点 = 边界 1.00s（「既是」被 jieba 拆成 既/是）",
@@ -139,9 +139,9 @@ check("时间单调递增",
       all(s(ws[i]["start"]) <= s(ws[i + 1]["start"]) for i in range(len(ws) - 1)))
 
 print("\n[7] _word_spans：没有 our_times 时退回官方词槽（行为不变）")
-off_words = [{"start": tc(0.0), "end": tc(0.5), "text": "人身"},
+off_words = [{"start": tc(0.0), "end": tc(0.5), "text": "事例"},
              {"start": tc(0.5), "end": tc(1.0), "text": "既是"},
-             {"start": tc(1.0), "end": tc(2.0), "text": "治病的"}]
+             {"start": tc(1.0), "end": tc(2.0), "text": "处理的"}]
 ws2 = CA._word_spans(TEXT, FPS, tc(0.0), tc(2.0), words=off_words, our_times=None)
 check("仍能出词", len(ws2) > 0)
 check("拼接不变", "".join(w["text"] for w in ws2) == TEXT)
@@ -161,17 +161,17 @@ official = {
     "language": "zh-CN",
     "segments": [
         {"start": tc(0.0), "end": tc(4.0),
-         "text": "人身既是治病的也是养生的",
-         "words": [{"start": tc(0.0), "end": tc(0.8), "text": "人身"},
+         "text": "事例既是处理的也是测试的",
+         "words": [{"start": tc(0.0), "end": tc(0.8), "text": "事例"},
                    {"start": tc(0.8), "end": tc(1.6), "text": "既是"},
-                   {"start": tc(1.6), "end": tc(2.6), "text": "治病的"},
+                   {"start": tc(1.6), "end": tc(2.6), "text": "处理的"},
                    {"start": tc(2.6), "end": tc(3.2), "text": "也是"},
-                   {"start": tc(3.2), "end": tc(4.0), "text": "养生的"}]},
+                   {"start": tc(3.2), "end": tc(4.0), "text": "测试的"}]},
     ],
 }
-TXT = "示例既是治病的，也是养生的"
-rel = [("示例", 0.0, 0.8), ("既是", 0.8, 1.6), ("治病", 1.6, 2.6),
-       ("的", 2.6, 3.2), ("也是", 3.2, 3.6), ("养生", 3.6, 4.0),
+TXT = "示例既是处理的，也是测试的"
+rel = [("示例", 0.0, 0.8), ("既是", 0.8, 1.6), ("处理", 1.6, 2.6),
+       ("的", 2.6, 3.2), ("也是", 3.2, 3.6), ("测试", 3.6, 4.0),
        ("的", 4.0, 4.0 + 0.01)]
 our_segs = [(0.0, 4.05, TXT, rel)]
 new, rep, st = CA.align(official["segments"], our_segs, FPS)
@@ -186,10 +186,10 @@ check("正文带逗号、没句号", "，" in new[0]["text"] and "。" not in ne
       new[0]["text"])
 check("词拼接 = 正文", "".join(w["text"] for w in new[0]["words"]) == new[0]["text"],
       "".join(w["text"] for w in new[0]["words"]))
-yy = [w for w in new[0]["words"] if "养生" in w["text"]]
-check("「养生」还在（没被劈开）", len(yy) == 1, str([w["text"] for w in new[0]["words"]]))
+yy = [w for w in new[0]["words"] if "测试" in w["text"]]
+check("「测试」还在（没被劈开）", len(yy) == 1, str([w["text"] for w in new[0]["words"]]))
 if yy:
-    check("「养生」起点贴合我们给的时间 3.6s（±0.15s）",
+    check("「测试」起点贴合我们给的时间 3.6s（±0.15s）",
           abs(s(yy[0]["start"]) - 3.6) < 0.15, "%.2f vs 3.60" % s(yy[0]["start"]))
 check("报告里有 [时间] 行", any(x.startswith("[时间]") for x in rep), str(rep[:3]))
 
