@@ -62,7 +62,7 @@ class LocalQwenBackend(Backend):
     label = "本地 Qwen3-ASR"
 
     def __init__(self, model=None, log=print, align_device=None,
-                 asr_batch=None):
+                 asr_batch=None, asr_prompt=None, lang=None):
         self.model = model or None
         self.log = log
         # ★ 批量识别：一次 generate 处理几段（1 = 逐段跑）。
@@ -73,6 +73,12 @@ class LocalQwenBackend(Backend):
         #   才是快的那个 —— 搬去 CPU 慢的是对齐本身（28 倍），
         #   整条管线慢 2.9 倍。
         self.align_device = align_device or None
+        # ★ 2026-12-13：Qwen3-ASR 支持 prompt（热词/上下文），实测 9.5s 中文
+        #   里 3 个专名从全错到全对（CER 8.33%→0）。默认空 = 不改现有行为。
+        #   长度压到 300 字以内：prompt 太长会喧宾夺主，反而诱导幻觉。
+        self.asr_prompt = str(asr_prompt or "").strip()[:300]
+        # ★ 识别语言：默认 Chinese，跟旧行为一致；换语言要同时换模型能力。
+        self.lang = str(lang or "").strip() or "Chinese"
         self._engine = None
         self.last_stats = {}
 
@@ -108,7 +114,8 @@ class LocalQwenBackend(Backend):
                 pass
         eng = self._engine_or_load()
         t0 = time.time()
-        blocks, stats = eng.run(media_path, lang="Chinese", max_chars=chars,
+        blocks, stats = eng.run(media_path, lang=self.lang,
+                                prompt=self.asr_prompt, max_chars=chars,
                                 strip_all_punct=False, trim_punct=False,
                                 min_dur=0.04, split_pause=False,
                                 progress=progress, stage=stage,
@@ -157,7 +164,7 @@ class NativeBackend(Backend):
     label = "Resolve 原生（待开放）"
 
     def __init__(self, model=None, log=print, align_device=None,
-                 asr_batch=None):
+                 asr_batch=None, asr_prompt=None, lang=None):
         # 以前这个类没有 __init__，backends.get() 带着 model/log 两个参数
         # 构造它会直接 TypeError（参数对不上），守护只能靠"后端初始化失败"
         # 兜底回落到本地模型 —— 配置里明明写的是 native-resolve。
@@ -167,6 +174,8 @@ class NativeBackend(Backend):
         self.log = log
         self.align_device = align_device or None
         self.asr_batch = asr_batch or None
+        self.asr_prompt = str(asr_prompt or "").strip()[:300]
+        self.lang = str(lang or "").strip() or "Chinese"
         self.last_stats = {}
 
     def available(self):

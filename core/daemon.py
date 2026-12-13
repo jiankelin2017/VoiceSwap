@@ -47,6 +47,10 @@ HB_FILE = os.path.join(STATE_DIR, "hb.txt")
 PID_FILE = os.path.join(STATE_DIR, "daemon.pid")
 STRIP_FLAG = os.path.join(STATE_DIR, "strip.set")
 DEFAULT_CFG = {"enabled": True, "check_sec": 10, "chars": 12, "model": "",
+               # 识别语言与热词：默认不改旧行为（Chinese / 空提示词）。
+               # asr_prompt 会进 ASR 缓存签名；改它 = 重跑识别，不是只改字。
+               "asr_lang": "Chinese",
+               "asr_prompt": "",
                # 空闲卸载：模型常驻约 3.6 GB 显存，空闲久了要还给 Resolve，
                # 否则用户接着点官方转录会顶到显存上限。但卸载后再用要重新
                # 加载（约 10 秒），所以别设太短：5 分钟会让"隔一会儿再转一次"
@@ -843,7 +847,9 @@ class Worker:
         """当前配置下的（识别模型, 对齐器设备, 批量大小）—— 变了就得重建后端。"""
         return (((cfg.get("model") or None) or (cfg.get("asr_model") or None) or ""),
                 (cfg.get("align_device") or ""),
-                str(cfg.get("asr_batch") or ""))
+                str(cfg.get("asr_batch") or ""),
+                str(cfg.get("asr_lang") or ""),
+                str(cfg.get("asr_prompt") or ""))
 
     @staticmethod
     def _make_backend(cfg):
@@ -860,7 +866,10 @@ class Worker:
                             #   （详见 asr_engine.py 顶部 ALIGN_DEVICE）。
                             align_device=(cfg.get("align_device") or None),
                             # ★ 批量识别：一次 generate 处理几段（1 = 逐段跑）
-                            asr_batch=(cfg.get("asr_batch") or None))
+                            asr_batch=(cfg.get("asr_batch") or None),
+                            # ★ 识别语言 + 热词（默认 Chinese / 空，旧行为不变）
+                            asr_prompt=(cfg.get("asr_prompt") or None),
+                            lang=(cfg.get("asr_lang") or None))
 
     def sync_backend(self, cfg):
         """配置换了识别模型 / 对齐器设备 → 重建后端。
@@ -874,9 +883,10 @@ class Worker:
         if spec == getattr(self, "_bspec", None):
             return False
         self._bspec = spec
-        log("识别设置变更：模型 %s / 对齐器 %s / 批量 %s → 重建后端"
+        log("识别设置变更：模型 %s / 对齐器 %s / 批量 %s / 语言 %s / 提示词 %s → 重建后端"
             % (spec[0] or "0.6b（默认）", spec[1] or "gpu（默认）",
-               spec[2] or "4（默认）"))
+               spec[2] or "4（默认）", spec[3] or "Chinese",
+               (spec[4] or "（空）")[:40]))
         try:
             self.backend.unload(log=log)
         except Exception as e:

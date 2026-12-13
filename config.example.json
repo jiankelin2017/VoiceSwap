@@ -4,6 +4,8 @@
  "chars": 12,
  "model": "",
  "asr_model": "0.6b",
+ "asr_lang": "Chinese",
+ "asr_prompt": "",
  "asr_batch": 4,
  "backend": "local-qwen3",
  "align_device": "gpu",

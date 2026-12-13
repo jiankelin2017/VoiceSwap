@@ -53,8 +53,17 @@ def base_sig(cfg):
       放进指纹后，切模型 = 设置变了 → 该素材按新模型重做（README 承诺的行为）。
     """
     model = str(cfg.get("model") or cfg.get("asr_model") or "").strip().lower() or "default"
-    return "c%s-p%d-m%s-l" % (int(cfg.get("chars") or 12),
-                              1 if cfg.get("strip_punct") else 0, model)
+    s = "c%s-p%d-m%s-l" % (int(cfg.get("chars") or 12),
+                           1 if cfg.get("strip_punct") else 0, model)
+    # ★ 2026-12-13：语言/热词会改变识别结果，必须进指纹；但默认值不加后缀，
+    #   保证老素材升级后不会因为签名变了而全部重跑一遍。
+    lang = str(cfg.get("asr_lang") or "").strip().lower()
+    if lang and lang not in ("chinese", "zh", "zh-cn", "zh_cn"):
+        s += "-L" + lang.replace(" ", "")
+    prompt = str(cfg.get("asr_prompt") or "").strip()
+    if prompt:
+        s += "-H" + hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:8]
+    return s
 
 
 def dict_sig(cfg=None):

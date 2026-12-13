@@ -41,6 +41,8 @@ Windows 10/11 · DaVinci Resolve **Studio 21.1.2+** · NVIDIA 显卡 · 显存 �
 ```json
 {
   "asr_model": "0.6b",      // 0.6b（默认，快·省显存）/ 1.7b（准）
+  "asr_lang": "Chinese",    // 识别语言；中文内容别改
+  "asr_prompt": "",         // 热词/上下文（≤200 字），默认空 = 旧行为
   "asr_batch": 4,           // 1 = 逐段（逐字一致，慢一倍）/ 4 = 批量
   "align_device": "gpu",    // gpu（默认）/ cpu（整条慢约 2.9 倍）
   "strip_punct": false,     // 去标点（SRT 与转录同时生效）
