@@ -230,7 +230,7 @@ def e2e4_rough_cut():
     """
     st = E2E_STATE
     if not st:
-        return {"name": "E2E-4 官方粗剪数据契约", "ok": False, "blocked": True,
+        return {"name": "E2E-4 粗剪数据契约（API，非 UI）", "ok": False, "blocked": True,
                 "err": "E2E-2 未通过，没有可复用的转录"}
     mi, fps = st["mi"], st["fps"]
     proj, mp = st["proj"], st["mp"]
@@ -239,13 +239,13 @@ def e2e4_rough_cut():
     tl = mp.CreateEmptyTimeline("E2E_cut_" + time.strftime("%H%M%S"),
                                 "00:00:00:00")
     if tl is None:
-        return {"name": "E2E-4 官方粗剪数据契约", "ok": False,
+        return {"name": "E2E-4 粗剪数据契约（API，非 UI）", "ok": False,
                 "err": "CreateEmptyTimeline 失败"}
     proj.SetCurrentTimeline(tl)
     time.sleep(0.3)
     if not mp.AppendToTimeline([{"mediaPoolItem": mi, "startFrame": 0,
                                  "endFrame": 249}]):
-        return {"name": "E2E-4 官方粗剪数据契约", "ok": False,
+        return {"name": "E2E-4 粗剪数据契约（API，非 UI）", "ok": False,
                 "err": "临时时间线 AppendToTimeline 失败"}
     # 只对当前时间线可靠。
     try:
@@ -289,13 +289,13 @@ def e2e4_rough_cut():
             restored = False
     else:
         restored = False
-    r = {"name": "E2E-4 官方粗剪数据契约", "segments": len(segs),
+    r = {"name": "E2E-4 粗剪数据契约（API，非 UI）", "segments": len(segs),
          "words": len(words), "bad_words": bad[:5], "monotonic": monotonic,
          "cut_word": (words[len(words) // 2][0] if words else None),
          "cut_frame": target, "cut_actual": cut_actual,
          "cut_ok": cut_ok, "restored": restored, "scratch_timeline": tl.GetName(),
-         "ui_note": "Resolve 无文本粗剪 API；此处验证词级时间可切，"
-                    "面板内『选中文字→删除』需人工/UI 自动化"}
+         "ui_note": "不做 UI 自动化（不属于官方骨架）；此处只验证词级时间"
+                    "可切，面板内『选中文字→删除』是人工验收项"}
     r["ok"] = (len(words) > 0 and not bad and monotonic and cut_ok and restored)
     if not r["ok"]:
         r["err"] = "词级时间不可用 / 切点不落帧 / 还原失败"
