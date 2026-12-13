@@ -50,3 +50,7 @@ tools/poc_20261213/media/
 tools/e2e_20261213/out/
 tools/e2e_20261213/media/*.srt
 tools/e2e_20261213/media/*.bak.json
+
+# 2026-12-13 官方标点探针的媒体/结果
+tools/probe_20261213/out/
+tools/probe_20261213/media/
