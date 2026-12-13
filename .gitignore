@@ -45,3 +45,8 @@ tools/ours_out/
 # 2026-12-13 PoC 的媒体与结果（可重新生成）
 tools/poc_20261213/out/
 tools/poc_20261213/media/
+
+# 2026-12-13 E2E 的结果 / 运行时字幕（媒体本身保留，方便复跑）
+tools/e2e_20261213/out/
+tools/e2e_20261213/media/*.srt
+tools/e2e_20261213/media/*.bak.json
