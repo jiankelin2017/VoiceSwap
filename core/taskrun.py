@@ -317,7 +317,11 @@ def do_export():
     _logline("面板导出文字：%s（%d 条）→ %s" % (os.path.basename(txt), n, txt))
     # 导出完直接把清单打开：面板上点「导出文字」的人，下一步就是改这份稿子
     opened = open_text(txt)
-    extra = "" if len(rows) == 1 else "（共 %d 个素材）" % len(rows)
+    extra = ""
+    if len(rows) > 1:
+        # 多素材时间线：面板一次只生成一份清单（last_txt 只记一条），
+        # 提示里必须说清楚只导了第 1 个，否则用户会以为其余素材也导出了。
+        extra = "（时间线上共 %d 个素材，本次仅导出第 1 个「%s」）" % (len(rows), nm)
     tail = ("（已打开）" if opened else "") + ("" if not copied else "（已复制）")
     _pub("ok", "已导出 %d 条 → %s%s%s"
          % (n, os.path.basename(txt), tail, extra),

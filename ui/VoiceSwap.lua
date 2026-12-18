@@ -1557,12 +1557,12 @@ local function refresh()
         if tl.Text ~= txt then tl.Text = txt end
         tl.StyleSheet = css
     end
-    -- 导回分两步：preview 出来的 2 分钟内，按钮变成「确认导回」
+    -- 导回分两步：preview 出来的 10 分钟内，按钮变成「确认导回」
     local ib = win:Find("ImportBtn")
     if ib then
         -- ★ 有效期跟 taskrun.py 的 PREVIEW_TTL 对齐（600 秒）：
-        --   面板原来按 120 秒判定，2~10 分钟之间回来点"确认导回"，
-        --   按钮已经变回"导回文字"，第一次点击只是重跑一次预览。
+        --   按钮显示和点击判定必须是同一个窗口，否则会出现
+        --   按钮写着「确认导回」、点下去却只重跑预览。
         local armed = t and t.state == "preview"
             and (os.time() - (tonumber(t.t) or 0)) <= 600
         local want = armed and "确认导回" or "导回文字"
@@ -1978,7 +1978,7 @@ end
 function win.On.ImportBtn.Clicked(ev)
     local t = read_task()
     local armed = t and t.state == "preview"
-        and (os.time() - (tonumber(t.t) or 0)) <= 120
+        and (os.time() - (tonumber(t.t) or 0)) <= 600
     if armed then
         if run_task("apply") then hint("正在写回 Resolve…", 20) end
     else

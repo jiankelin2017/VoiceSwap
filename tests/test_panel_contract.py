@@ -124,11 +124,14 @@ def main():
     if 'Run """' in lua:
         fails.append("面板的 make_vbs 还有三连引号（800A0401 的老写法）")
 
-    # ── ⑧ 导回的有效期要和 taskrun 一致 ──
+    # ── ⑧ 导回的有效期要和 taskrun 一致（显示和点击两处都要一致） ──
     import taskrun
-    m = re.search(r"\<=\s*(\d+)\)\s*$", "", re.M)
-    if "(os.time() - (tonumber(t.t) or 0)) <= 600" not in lua:
-        fails.append("面板的导回有效期不是 600 秒（与 taskrun.PREVIEW_TTL 不一致）")
+    ttl = int(getattr(taskrun, "PREVIEW_TTL", 0) or 0)
+    pat = "(os.time() - (tonumber(t.t) or 0)) <= %d" % ttl
+    if ttl <= 0 or lua.count(pat) < 2:
+        fails.append("面板的导回有效期不是 %d 秒（按钮显示与点击判定要一致）" % ttl)
+    if "(tonumber(t.t) or 0)) <= 120" in lua:
+        fails.append("面板还残留 120 秒的旧导回有效期（点击会只重跑预览）")
 
     # ── ⑨ taskrun：忙闲判定不能把「已写入」当忙 ──
     tr = io.open(os.path.join(CORE, "taskrun.py"), encoding="utf-8").read()
@@ -150,6 +153,12 @@ def main():
     # ── ⑫ taskrun：SystemExit 也要接住（否则面板永远停在「运行中」） ──
     if "except SystemExit as e:" not in tr:
         fails.append("taskrun.main 没有接 SystemExit（任务会永远停在「运行中」）")
+
+    # ── ⑬ 多素材时间线：只导第一份时必须说清楚 ──
+    if "（共 %d 个素材）" in tr:
+        fails.append("taskrun 导出多素材时间线时仍只提示总数（看起来像全导了）")
+    if "本次仅导出第 1 个" not in tr:
+        fails.append("taskrun 导出提示没有说明只导出第一份素材")
 
     if fails:
         print("!!! 面板契约 %d 处不符合预期 !!!" % len(fails))

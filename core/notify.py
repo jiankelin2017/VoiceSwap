@@ -216,22 +216,28 @@ def notify(kind, cfg, media=None, name="", detail="", quiet=None):
     ★ 去重：同一个素材 + 同一个原因，notify_dedup_sec（默认 600 秒）内只发一次。
       守护失败后会重试，不去重的话每轮都弹一遍。
     """
+    want_toast = bool(cfg.get("notify_toast", True))
+    want_sound = bool(cfg.get("notify_sound", True))
+    if not want_toast and not want_sound:
+        return False
     if _dedup_hit(kind, name, detail, cfg):
         return False
     batch_quiet = cfg.get("notify_quiet", True) if quiet is None else quiet
-    if cfg.get("notify_sound", True) and not batch_quiet:
-        _beep(kind)
-    if not cfg.get("notify_toast", True):
-        return
     if batch_quiet:
+        # ★ 弹窗和提示音要分开累计：以前关掉弹窗就在这里提前 return，
+        #   默认 notify_quiet=true 时既没弹窗也没声音，「只响铃不弹窗」直接失效。
         with _lock:
             _pending[kind].append(name or "")
             if kind == "fail":
                 _LAST_DETAIL[0] = detail or ""
-        return
-    # 格式固定：标题 = 片头名称，副标题 = 转录成功 / 转录失败，原因只在失败时作第三行
-    _show(kind, name or "VoiceSwap", "转录成功" if kind == "done" else "转录失败",
-          detail if kind == "fail" else "")
+        return True
+    if want_sound:
+        _beep(kind)
+    if want_toast:
+        # 格式固定：标题 = 片头名称，副标题 = 转录成功 / 转录失败，原因只在失败时作第三行
+        _show(kind, name or "VoiceSwap", "转录成功" if kind == "done" else "转录失败",
+              detail if kind == "fail" else "")
+    return True
 
 
 def flush(cfg):

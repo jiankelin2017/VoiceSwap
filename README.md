@@ -66,7 +66,7 @@ Windows 10/11 · DaVinci Resolve **Studio 21.1.2+** · NVIDIA 显卡 · 显存 �
 1. 只能换文字，不能换引擎；官方错字会闪现一会儿，Resolve 读回时会自行重新分段并在静音处插 `(...)`。
 2. 字幕轨要么旁挂 SRT 手工导入，要么用官方「从音频创建字幕」（它会用官方文字）；`chars` 只影响转录断行与旁挂 SRT。
 3. 官方结构不可用（词级判据不达标）时**一个字都不写**，保留官方原文。
-4. 时间线起点非零已实测（`01:00:00:00` / 25 fps，落点 = 起点 + SRT 首条）；**素材自身 Start TC 非零**仍未验证。
+4. 时间线起点与素材自身 Start TC 非零均已实测（`01:00:00:00` / 25 fps：素材落在时间线 90000 帧起，写入/读回/官方转录都以 Start TC 为基准）。
 5. 批量解码会在两可处改动个别字（284 段里 17 段差 1–2 字，相似度 0.9978）；要逐字一致设 `asr_batch: 1`。
 6. 段间空隙 **< 1 秒**的相邻段会被 Resolve 合并；本工具切段阈值已对齐到 1 秒，写多少段读回多少段。
 7. 转录面板的搜索按「官方词条」匹配：官方把词拆成单字时（如「秒杀」→`秒`+`杀`），搜组合词搜不到，单字可搜。纯官方转录同样如此。
@@ -88,15 +88,13 @@ tests/      单元测试与独立性自检
 cd installer && build.bat        :: 出 zip + Inno Setup exe
 ```
 
-测试（`tests/` 下逐个跑，全部应通过）：
+测试（`tests/` 下逐个跑，全部应通过；`test_standalone.py` 是开发机自检，路径不匹配时可跳过）：
 
-```bat
-python tests\test_core.py
-python tests\test_asr_engine.py
-python tests\test_roundtrip.py
-python tests\test_chain_guard.py
-python tests\test_line_pack.py
-python tests\test_split_models.py
+```powershell
+Get-ChildItem tests\test_*.py | Sort-Object Name | ForEach-Object {
+  & python -X utf8 $_.FullName
+  if ($LASTEXITCODE -ne 0) { Write-Host "FAIL $($_.Name)" }
+}
 ```
 
 ## 许可证
