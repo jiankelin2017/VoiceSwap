@@ -18,7 +18,13 @@
 import os
 import sys
 
-API = r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting"
+def _default_api():
+    pd = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return os.path.join(pd, "Blackmagic Design", "DaVinci Resolve",
+                        "Support", "Developer", "Scripting")
+
+
+API = _default_api()
 LIB_CANDIDATES = [
     r"D:\DaVinci Resolve\fusionscript.dll",
     r"C:\Program Files\Blackmagic Design\DaVinci Resolve\fusionscript.dll",
@@ -69,15 +75,22 @@ def connect(log=print):
         log("连接 Resolve 失败：%s" % msg)
         return None
 
-    if not os.path.isdir(API):
-        return fail("脚本 API 目录不存在：%s（Resolve 的「外部脚本」组件没装？）" % API)
-    lib = next((p for p in LIB_CANDIDATES if os.path.exists(p)), None)
+    # 优先尊重用户/安装器设置的环境变量，缺失或指向无效路径时才用探测值
+    api_env = os.environ.get("RESOLVE_SCRIPT_API") or ""
+    api = api_env if (api_env and os.path.isdir(api_env)) else API
+    lib_env = os.environ.get("RESOLVE_SCRIPT_LIB") or ""
+    lib = lib_env if (lib_env and os.path.exists(lib_env)) else next(
+        (p for p in LIB_CANDIDATES if os.path.exists(p)), None)
+    if not os.path.isdir(api):
+        return fail("脚本 API 目录不存在：%s（Resolve 的「外部脚本」组件没装？）" % api)
     if not lib:
         return fail("找不到 fusionscript.dll（安装位置不在默认路径，"
                     "可用 RESOLVE_SCRIPT_LIB 指定）")
-    os.environ["RESOLVE_SCRIPT_API"] = API
-    os.environ["RESOLVE_SCRIPT_LIB"] = lib
-    mods = os.path.join(API, "Modules")
+    if not (api_env and os.path.isdir(api_env)):
+        os.environ["RESOLVE_SCRIPT_API"] = api
+    if not (lib_env and os.path.exists(lib_env)):
+        os.environ["RESOLVE_SCRIPT_LIB"] = lib
+    mods = os.path.join(api, "Modules")
     if mods not in sys.path:
         sys.path.insert(0, mods)
     try:
@@ -106,22 +119,24 @@ def ctx(rs):
 
 
 def timeline_fps(tl):
+    """时间线帧率（兼容 '29.97 DF' 这类带后缀的设置值）。"""
     try:
-        return float(tl.GetSetting("timelineFrameRate") or 30) or 30.0
+        raw = str(tl.GetSetting("timelineFrameRate") or "").strip()
+        f = float(raw.split()[0]) if raw else 30.0
+        return f if 1 < f < 240 else 30.0
     except Exception:
         return 30.0
 
 
-def video_clips(tl):
-    """时间线上所有视频片段（含 item 对象）。"""
+def _track_clips(tl, kind):
     out = []
     try:
-        n = tl.GetTrackCount("video") or 0
+        n = tl.GetTrackCount(kind) or 0
     except Exception:
         n = 0
     for i in range(1, n + 1):
         try:
-            items = tl.GetItemListInTrack("video", i) or []
+            items = tl.GetItemListInTrack(kind, i) or []
         except Exception:
             items = []
         for it in items:
@@ -135,6 +150,7 @@ def video_clips(tl):
             try:
                 out.append({
                     "track": i,
+                    "kind": kind,
                     "rec0": int(round(float(it.GetStart() or 0))),
                     "rec1": int(round(float(it.GetEnd() or 0))),
                     "src0": int(round(float(it.GetSourceStartFrame() or 0))),
@@ -144,6 +160,44 @@ def video_clips(tl):
                 })
             except Exception:
                 continue
+    return out
+
+
+def video_clips(tl, kinds=("video",)):
+    """时间线上所有视频片段（含 item 对象）；可传 kinds=("video","audio")。"""
+    out = []
+    for kind in kinds:
+        out.extend(_track_clips(tl, kind))
+    out.sort(key=lambda c: c["rec0"])
+    return out
+
+
+def media_clips(tl):
+    """时间线上带媒体池项的视频+音频片段。
+
+    · 跳过标题/生成器/调整层等取不到 MediaPoolItem 的片段；
+    · 同一素材的链接音视频（时间范围相同）只留一条；
+    · 纯音频时间线也能拿到素材。
+    """
+    out, seen = [], set()
+    for c in video_clips(tl, kinds=("video", "audio")):
+        try:
+            mi = c["item"].GetMediaPoolItem()
+        except Exception:
+            mi = None
+        if mi is None:
+            continue
+        try:
+            uid = mi.GetUniqueId() or mi.GetName()
+        except Exception:
+            uid = c.get("name") or ""
+        key = (uid, c["rec0"], c.get("rec1"), c["src0"])
+        if key in seen:
+            continue
+        seen.add(key)
+        c2 = dict(c)
+        c2["media"] = mi
+        out.append(c2)
     out.sort(key=lambda c: c["rec0"])
     return out
 
@@ -155,17 +209,12 @@ def source_file(tl, log=print):
     只要时间线上所有片段都来自同一个素材，一次识别就能覆盖。
     返回 (path, media_item, None) 或 (None, None, 原因)。
     """
-    clips = video_clips(tl)
+    clips = media_clips(tl)
     if not clips:
-        return None, None, "时间线上没有视频片段"
+        return None, None, "时间线上没有可用的音视频片段"
     first = None
     for c in clips:
-        try:
-            mi = c["item"].GetMediaPoolItem()
-        except Exception:
-            mi = None
-        if mi is None:
-            return None, None, "有片段取不到媒体池项"
+        mi = c["media"]
         if first is None:
             first = mi
             continue
@@ -190,18 +239,18 @@ def media_file(tl, log=print):
 
     返回 (path, None) 或 (None, 原因)。
     """
-    clips = video_clips(tl)
+    clips = media_clips(tl)
     if not clips:
-        return None, "时间线上没有视频片段"
+        return None, "时间线上没有可用的音视频片段"
     if len(clips) > 1:
-        return None, "时间线上有 %d 个视频片段（先支持单片段）" % len(clips)
+        return None, "时间线上有 %d 个音视频片段（先支持单片段）" % len(clips)
     c = clips[0]
     if c["src0"] != 0:
         return None, "片段从素材第 %d 帧开始（先支持从 0 帧开始）" % c["src0"]
     if abs(c["speed"] - 100.0) > 1e-3:
         return None, "片段是 %.2f%% 变速（先支持原速）" % c["speed"]
     try:
-        mi = c["item"].GetMediaPoolItem()
+        mi = c["media"]
         path = mi.GetClipProperty("File Path") if mi else ""
     except Exception:
         path = ""

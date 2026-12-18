@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import tctime as _TC  # noqa: E402
 import transcription as TR  # noqa: E402
 
 
@@ -80,7 +81,8 @@ def retime_cues(cues, clips, fps):
 
 
 def _ts(frame, fps):
-    total_ms = int(round(max(0, int(frame)) * 1000.0 / max(1e-6, fps)))
+    total_ms = int(round(
+        max(0.0, _TC.frame_to_seconds(max(0, int(frame)), fps)) * 1000.0))
     h, rem = divmod(total_ms, 3600000)
     m, rem = divmod(rem, 60000)
     s, ms = divmod(rem, 1000)

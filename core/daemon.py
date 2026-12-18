@@ -20,6 +20,7 @@
 """
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -33,6 +34,7 @@ import backends  # noqa: E402
 import sinks  # noqa: E402
 import resolve_io  # noqa: E402
 import transcription as TR  # noqa: E402
+import tctime as _TC  # noqa: E402
 import chain_align as CHAIN  # noqa: E402
 import notify  # noqa: E402
 import statefile  # noqa: E402
@@ -217,40 +219,129 @@ def _native_job(proj, api="GetTranscribeAudioStatus"):
     return st, running
 
 
-_SD_SEEN = {"key": None}
+_SD_SEEN = {"key": None, "orig": None, "project": None}
+
+
+def _get_project_setting(proj, key):
+    """读工程设置：优先单数 GetSetting(key)（轻量），取不到再退回全量 GetSettings()。"""
+    if proj is None:
+        return None
+    if hasattr(proj, "GetSetting"):
+        try:
+            v = proj.GetSetting(key)
+            if v is not None and str(v).strip() != "":
+                return v
+        except Exception:
+            pass
+    if hasattr(proj, "GetSettings"):
+        try:
+            d = proj.GetSettings() or {}
+            if isinstance(d, dict) and key in d:
+                v = d.get(key)
+                if v is not None and str(v).strip() != "":
+                    return v
+        except Exception:
+            pass
+    return None
+
+
+def _set_project_setting(proj, key, val):
+    """写工程设置 → (成功吗, 错误说明)。优先官方 SetSettings()，兼容 SetSetting()。"""
+    if proj is None:
+        return False, "工程对象为空"
+    errs = []
+    if hasattr(proj, "SetSettings"):
+        try:
+            return bool(proj.SetSettings({key: val})), ""
+        except Exception as e:
+            errs.append("SetSettings %s: %s" % (type(e).__name__, e))
+    if hasattr(proj, "SetSetting"):
+        try:
+            return bool(proj.SetSetting(key, val)), ""
+        except Exception as e:
+            errs.append("SetSetting %s: %s" % (type(e).__name__, e))
+    return False, "；".join(errs) or "该版本没有工程设置写入接口"
+
+
+def _proj_drop_frame(proj=None, tl=None):
+    """工程/时间线的 Drop-Frame 开关（都查不到当 False）。"""
+    try:
+        if tl is not None and TR.drop_frame_of(tl):
+            return True
+    except Exception:
+        pass
+    try:
+        if proj is not None and TR.drop_frame_of(proj):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _guard_speaker_detection(proj):
-    """把工程的「说话人检测」关掉（这个模式不需要，且会破坏预写）。
+    """把工程的「说话人检测」关掉（文件夹模式不需要，且会覆盖我们的预写）。
 
     实测（Resolve Studio 21.2.1）：
       · 素材已有我们的转录 + 说话人检测关 → 官方 TranscribeAudio 任务根本不启动，
         40 秒后我们的文本原样保留；
       · 说话人检测开 → 官方任务照跑，2 秒后用官方文本覆盖我们的。
+    ★ 21.2.2 官方 Project 契约只声明 GetSettings()/SetSettings()；运行时
+      单数 GetSetting()/SetSetting() 也在。两个都兼容。
+    ★ 失败不写缓存：偶发失败下一轮还要重试。
+    ★ 记下用户原来的值，切到原生模式时由 _restore_speaker_detection 恢复。
     """
     try:
-        cur = str(proj.GetSetting("speakerDetection") or "").strip()
+        cur = str(_get_project_setting(proj, "speakerDetection") or "").strip()
     except Exception:
         return
     if cur in ("", "0", "false", "False", "off", "no"):
         _SD_SEEN["key"] = None
         return
-    key = (proj.GetName() or "", cur)
+    try:
+        pname = proj.GetName() or ""
+    except Exception:
+        pname = ""
+    key = (pname, cur)
     if _SD_SEEN["key"] == key:
         return                     # 同一件事只记一次，别刷屏
-    _SD_SEEN["key"] = key
-    try:
-        ok = proj.SetSetting("speakerDetection", "0")
-    except Exception as e:
-        log("关闭说话人检测失败：%s: %s" % (type(e).__name__, e))
+    if _SD_SEEN.get("project") != pname:
+        _SD_SEEN["project"] = pname
+        _SD_SEEN["orig"] = cur
+    ok, err = _set_project_setting(proj, "speakerDetection", "0")
+    if not ok:
+        log("关闭说话人检测失败：%s（下一轮会重试）" % (err or "返回 False"))
         return
-    log("工程的说话人检测开着（%s）→ 已自动关闭（%s）："
-        "开着时官方转录会覆盖我们的预写" % (cur, "成功" if ok else "返回 False"))
+    _SD_SEEN["key"] = key        # 只有写成功才缓存
+    log("工程的说话人检测开着（%s）→ 已自动关闭："
+        "开着时官方转录会覆盖我们的预写" % cur)
 
 
-def _clip_start_frame(media, fps):
+def _restore_speaker_detection(proj):
+    """切回原生模式时，把用户原来的「说话人检测」设置恢复回去。"""
+    orig = _SD_SEEN.get("orig")
+    if not orig:
+        return
+    try:
+        pname = proj.GetName() or ""
+    except Exception:
+        pname = ""
+    if _SD_SEEN.get("project") not in (None, pname):
+        return
+    cur = str(_get_project_setting(proj, "speakerDetection") or "").strip()
+    if cur not in ("", "0", "false", "False", "off", "no"):
+        _SD_SEEN.update({"key": None, "orig": None, "project": None})
+        return
+    ok, err = _set_project_setting(proj, "speakerDetection", orig)
+    if ok:
+        log("已恢复工程的说话人检测设置：%s" % orig)
+        _SD_SEEN.update({"key": None, "orig": None, "project": None})
+    else:
+        log("恢复说话人检测设置失败（%s），下一轮重试" % (err or "返回 False"))
+
+
+def _clip_start_frame(media, fps, drop_frame=False):
     """素材 Start TC 的帧号（0 = 从 00:00:00:00 起算）。实现统一在 transcription。"""
-    return TR.media_start_frame(media, fps)
+    return TR.media_start_frame(media, fps, drop_frame=drop_frame)
 
 
 def _clip_frames(media):
@@ -261,26 +352,29 @@ def _clip_frames(media):
     return int(v) if v.isdigit() else 0
 
 
-def _placeholder_doc(media, fps, text, base_mode="start_tc"):
+def _placeholder_doc(media, fps, text, base_mode="start_tc", drop_frame=False):
     """一条占位转录：1 段 1 词，跨 1 秒。
 
     base_mode 是时间码基准：官方文档说词时间是素材源时间码、从片段 Start TC 起算，
     而现有 build_doc 是从 0 起算；Start TC 为 00:00:00:00 时两者一致。
     非零起点时先按 Start TC 写，被拒再按 0 写。
     """
-    base = _clip_start_frame(media, fps) if base_mode == "start_tc" else 0
-    span = max(1, min(_clip_frames(media) or 1, int(round(fps))))
-    s, e = TR.fmt_tc(base, fps), TR.fmt_tc(base + span, fps)
+    base = (_clip_start_frame(media, fps, drop_frame)
+            if base_mode == "start_tc" else 0)
+    span = max(1, min(_clip_frames(media) or 1, int(round(_TC.real_fps(fps)))))
+    s = TR.fmt_tc(base, fps, drop_frame)
+    e = TR.fmt_tc(base + span, fps, drop_frame)
     return {"language": "zh-CN", "segments": [
         {"start": s, "end": e, "text": text,
          "words": [{"start": s, "end": e, "text": text}]}]}
 
 
-def _write_placeholder(media, fps, cfg):
+def _write_placeholder(media, fps, cfg, drop_frame=False):
     text = str(cfg.get("placeholder_text") or "（识别中…）")
     for mode in ("start_tc", "zero"):
         try:
-            ok = bool(media.SetTranscription(_placeholder_doc(media, fps, text, mode)))
+            ok = bool(media.SetTranscription(
+                _placeholder_doc(media, fps, text, mode, drop_frame=drop_frame)))
         except Exception as e:
             log("  写占位转录失败：%s: %s" % (type(e).__name__, e))
             return False
@@ -661,11 +755,9 @@ def _needs_work(media, mpath, sig="", job_seq=None, fresh_secs=20.0):
     if segs == 0:
         return True, "还没有转录"
     if same_file and stt.get("fp") == fp:
-        # 老状态文件可能是"尊重人工修改"这个功能之前写的，没有 struct。
-        # 顺手补一次（只补一次：补完 fp 仍匹配，下轮直接走快速通道），
-        # 否则用户第一次改字仍然会被判成"不是我们的"而覆盖掉。
-        if not stt.get("struct"):
-            _save_state(mpath, fp, segs, sig, job_seq=job_seq, tr=cur)
+        # 指纹命中：回写状态刷新时间戳与 job_seq，让快速通道覆盖更久
+        # （减少每轮 GetTranscription 的序列化开销），同时补上老状态缺的 struct。
+        _save_state(mpath, fp, segs, sig, job_seq=job_seq, tr=cur)
         return False, "已替换"
     # 指纹变了不等于要重做：段边界、段数、说话人全都没动，说明只是**文字**
     # 被人改过（在 Resolve 面板里改字，或别的脚本写了文字）。这是人家想要的
@@ -749,22 +841,33 @@ def _chain_ready(media, mpath, cfg, proj=None):
             return False, "官方转录未产出（%s）" % (jtxt or jstat)
         return False, "还没有官方转录"
     n = sum(len(s.get("text") or "") for s in segs)
+    fp, _nseg = _fp(cur)
+    sig = "%s|%d|%d" % (fp, len(segs), n)
+    seq = _JOB_SEQ[0]
     st = _CHAIN.get(mpath)
     if st is None:
-        st = {"n": n, "rounds": 0, "first": now}
-    elif st.get("n") != n:
-        st["n"] = n
+        st = {"n": n, "rounds": 0, "first": now, "sig": sig, "job_seq": seq}
+    elif st.get("sig") is not None and st.get("sig") != sig:
+        st.update({"n": n, "rounds": 0, "sig": sig})
+        st.pop("settled", None)         # 段数/字数/文字变了：重新等稳定
+    elif (st.get("settled") and st.get("job_seq") is not None
+          and st.get("job_seq") != seq):
+        # 官方又完成过一次任务：之前缓存的"已稳定"作废，重新确认
         st["rounds"] = 0
-        st.pop("settled", None)         # 字数又变了：重新等稳定
+        st["job_seq"] = seq
+        st.pop("settled", None)
     else:
         st["rounds"] = int(st.get("rounds") or 0) + 1
     _CHAIN[mpath] = st
 
     need = max(1, int(cfg.get("chain_settle_rounds", 2)))
-    if st.get("settled"):
+    evidence = bool(segs) and n > 0
+    if st.get("settled") and evidence:
         return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
-    if not jrun and int(st.get("rounds") or 0) >= need:
+    if not jrun and evidence and int(st.get("rounds") or 0) >= need:
         st["settled"] = True
+        st["job_seq"] = seq
+        st["sig"] = sig
         _CHAIN[mpath] = st
         return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
 
@@ -818,10 +921,24 @@ def _structure_doc(media, mpath):
             base = _official_baseline(mpath)
             if base is not None:
                 return base, "官方基线"
+        elif fp and fp != st_fp and (cur.get("segments") or []):
+            # 当前转录不是我们上次写的那份 → 官方重新转录/外部写入：
+            # 刷新基线为新官方结构，避免之后重做还拿旧基线 A 覆盖新官方 B
+            try:
+                bak = os.path.join(STATE_DIR,
+                                   os.path.basename(mpath) + ".transcription.bak.json")
+                os.makedirs(os.path.dirname(bak), exist_ok=True)
+                with open(bak, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(cur, f, ensure_ascii=False)
+                log("  [结构] 当前转录不是上次写入的内容 → 已刷新官方基线：%s"
+                    % os.path.basename(bak))
+            except Exception as e:
+                log("  [结构] 刷新官方基线失败：%s" % e)
+            return cur, "当前转录（已刷新官方基线）"
     return cur, "当前转录"
 
 
-def _chain_doc(media, blocks, fps, cfg, words_abs=None, mpath=""):
+def _chain_doc(media, blocks, fps, cfg, words_abs=None, mpath="", drop_frame=False):
     """把我们的识别结果对齐到官方转录结构上。返回 (doc, 说明)。
 
     对齐失败一律不写：宁可不改，也不能把文字写错段。
@@ -843,8 +960,8 @@ def _chain_doc(media, blocks, fps, cfg, words_abs=None, mpath=""):
     # ★ Start TC 非零：我们的识别块/逐字时间是【文件 0 帧】基准（ASR 从 0 秒起），
     #   官方结构是【素材源时间码】（从 Start TC 起算）。对齐前把我们的时间整体
     #   平移到同一基准；否则静音区间/切点/词时间全都会错位。
-    base_f = TR.media_start_frame(media, fps)
-    base_s = float(base_f) / float(fps or 1.0)
+    base_f = TR.media_start_frame(media, fps, drop_frame)
+    base_s = _TC.frame_to_seconds(base_f, fps)
     if base_s:
         # 防御：若官方转录实际是 0 基（与 21.2.2 文档不符），就别平移
         try:
@@ -997,9 +1114,10 @@ class Worker:
         self.last_stats = getattr(self.backend, "last_stats", None) or {}
         return blocks
 
-    def apply(self, mp, tl, doc, fps, media, backup_key):
+    def apply(self, mp, tl, doc, fps, media, backup_key, drop_frame=None):
         return self.sink.apply(mp, tl, doc, fps, media=media,
-                               backup_key=backup_key, log=log)
+                               backup_key=backup_key, log=log,
+                               drop_frame=drop_frame)
 
     def unload(self):
         """空闲卸载后端模型（释放显存）。后端不支持时返回 0。"""
@@ -1035,7 +1153,8 @@ def _idle_unload(worker, cfg):
 
 
 def _source_time_cues(blocks, fps):
-    return [(int(round(s * fps)), int(round(e * fps)), t) for s, e, t in blocks]
+    return [(_TC.seconds_to_frame(s, fps), _TC.seconds_to_frame(e, fps), t)
+            for s, e, t in blocks]
 
 
 def _fix_dict(blocks, cfg):
@@ -1087,91 +1206,6 @@ def _ai_fix(blocks, cfg):
         return blocks, "跳过（%s: %s），本轮用词典结果" % (type(e).__name__, e)
 
 
-def _official_transcribe(proj, media, mpath, cfg, tl_name, base):
-    """用官方引擎：清空旧转录 → TranscribeAudio → 等任务结束。
-
-    实测：素材已有转录时，官方任务会被立刻 Cancelled；所以必须先清空。
-    失败时把原转录写回去（不丢数据）。
-    """
-    old = media.GetTranscription() or {}
-    old_fp, old_n = _fp(old)
-    _pub(cfg, state="官方转写中…", timeline=tl_name, media=base, pct=2)
-    try:
-        if old_n:
-            media.ClearTranscription()
-        started = media.TranscribeAudio()
-    except Exception as e:
-        log("  调用官方转写失败：%s: %s" % (type(e).__name__, e))
-        if old_n:
-            try:
-                media.SetTranscription(old)
-            except Exception:
-                pass
-        return False
-    if not started:
-        log("  官方转写没能启动（返回 False）")
-        if old_n:
-            try:
-                media.SetTranscription(old)
-            except Exception:
-                pass
-        return False
-
-    log("  已调用官方转写，等待任务结束…")
-    t0 = time.time()
-    last, pct_last = "", -1
-    while time.time() - t0 < 1800:
-        if os.path.exists(STOP_FILE):
-            log("  用户停止（官方任务可能仍在后台跑）")
-            return "stopped"
-        info = {}
-        try:
-            info = proj.GetTranscribeAudioStatus() or {}
-        except Exception:
-            info = {}
-        st = str(info.get("JobStatus") or "")
-        pct = int(info.get("CompletionPercentage") or 0)
-        if st != last:
-            log("  官方任务状态：%s" % (st or "?"))
-            last = st
-        if pct != pct_last:
-            pct_last = pct
-            _pub(cfg, state="官方转写中 %d%%" % pct, timeline=tl_name,
-                 media=base, pct=max(2, min(99, pct)))
-        low = st.strip().lower()
-        tr = media.GetTranscription() or {}
-        nseg = len(tr.get("segments") or [])
-        if low in ("complete", "completed") and nseg > 0:
-            break
-        if low in ("failed", "error", "cancelled", "canceled", "inactive"):
-            time.sleep(1.0)
-            tr = media.GetTranscription() or {}
-            nseg = len(tr.get("segments") or [])
-            if nseg == 0:
-                break
-        time.sleep(1.0)
-
-    tr = media.GetTranscription() or {}
-    fp, n = _fp(tr)
-    if n == 0:
-        # 失败：原转录写回去，别把人家的东西弄丢
-        if old_n:
-            try:
-                media.SetTranscription(old)
-                log("  官方未产出转录，已恢复原转录（%d 段）" % old_n)
-            except Exception as e:
-                log("  恢复原转录失败：%s" % e)
-        _pub(cfg, state="官方未产出转录", timeline=tl_name, media=base, pct=0)
-        _save_state(mpath, old_fp if old_n else "EMPTY", old_n, _cfg_sig(cfg),
-                    tr=(old if old_n else None))
-        return "empty"
-    _save_state(mpath, fp, n, _cfg_sig(cfg), tr=tr)
-    log("  官方转写完成：%d 段（指纹 %s）" % (n, fp))
-    _pub(cfg, state="官方已转写", timeline=tl_name, media=base, pct=0)
-    return True
-
-
-
 def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
            why="", job_running=False, chain=False):
     base = os.path.basename(mpath)
@@ -1180,6 +1214,12 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     _pub(cfg, state="识别中…", timeline=tl_name, media=base, pct=1)
 
     proj = rs.GetProjectManager().GetCurrentProject()
+    df = _proj_drop_frame(proj, tl_obj)
+    try:
+        if _TC.is_df_tc(str(media.GetClipProperty("Start TC") or "")):
+            df = True
+    except Exception:
+        pass
     key = _cache_key(media, mpath, cfg)
     if chain:
         # 原生转录的 doc 依赖官方段结构，同一份识别结果配不同官方转录会得到
@@ -1194,7 +1234,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     if (not job_running and not chain and hit is None
             and cfg.get("placeholder", False)
             and why.startswith("还没有转录")):
-        ph = _write_placeholder(media, fps, cfg)
+        ph = _write_placeholder(media, fps, cfg, drop_frame=df)
 
     # 当前阶段/进度：心跳线程要用它，否则每 2 秒会把阶段消息盖成「识别中…」
     _cur = {"state": "识别中…", "pct": 1}
@@ -1336,12 +1376,32 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         if arep:
             log("  AI 校正：%s" % arep)
 
-    base_frame = _clip_start_frame(media, fps)
+    base_frame = _clip_start_frame(media, fps, df)
     if not chain:
-        doc = TR.build_doc(
-            _source_time_cues(blocks, fps), fps,
-            strip_punct=bool(cfg.get("strip_punct")),
-            base_frame=base_frame)
+        doc = None
+        try:
+            old_doc = media.GetTranscription() or {}
+        except Exception:
+            old_doc = {}
+        if (old_doc.get("segments") or []):
+            # 已有转录（官方或之前写入）：能借官方段边界/说话人/词级时间就借结构，
+            # 只替换文字；结构不可用时才退回按我们的识别块重新分段。
+            aligned, cerr = _chain_doc(media, blocks, fps, cfg,
+                                       words_abs=words_abs, mpath=mpath,
+                                       drop_frame=df)
+            if aligned is not None:
+                doc = aligned
+                log("  [结构] 已有转录 → 按官方结构替换文字（%s）" % cerr)
+            else:
+                log("  [结构] 已有转录结构不可用（%s）→ 退回重新分段" % cerr)
+        if doc is None:
+            doc = TR.build_doc(
+                _source_time_cues(blocks, fps), fps,
+                language=TR.doc_language(cfg.get("asr_lang")),
+                strip_punct=bool(cfg.get("strip_punct")),
+                base_frame=base_frame, drop_frame=df)
+        else:
+            doc = TR.format_doc_tc(doc, fps, df)
 
     # ★ 官方任务在跑：变更类调用会被拒，先缓存，等它结束再写
     if job_running or _native_job(proj)[1]:
@@ -1354,7 +1414,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         # 原生转录：官方结构已稳定，把文字对齐进去（不重新分段）
         _pub(cfg, state="对齐官方结构…", timeline=tl_name, media=base, pct=100)
         doc, cerr = _chain_doc(media, blocks, fps, cfg, words_abs=words_abs,
-                               mpath=mpath)
+                               mpath=mpath, drop_frame=df)
         if doc is None:
             # ★ 日志说清「没写」而不是「失败」：结构不可用是故意不写。
             #   面板状态串保持原样 —— 面板靠它判断终态，改字要同步改契约。
@@ -1364,6 +1424,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
             _pub(cfg, state="对齐失败，保留官方原文", timeline=tl_name,
                  media=base, pct=0)
             return False
+        doc = TR.format_doc_tc(doc, fps, df)
         log("  原生转录：%s" % cerr)
 
     mp = proj.GetMediaPool()
@@ -1377,7 +1438,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         return "paused"
     bak = os.path.join(STATE_DIR, os.path.basename(mpath))
     _pub(cfg, state="写入中…", timeline=tl_name, media=base, pct=100)
-    res = worker.apply(mp, tl, doc, fps, media=media, backup_key=bak)
+    res = worker.apply(mp, tl, doc, fps, media=media, backup_key=bak,
+                       drop_frame=df)
     if not res.get("ok"):
         if _native_job(proj)[1]:
             log("  写入被官方任务挡住：结果已缓存，等它结束再写")
@@ -1398,7 +1460,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     cur2 = media.GetTranscription() or {}
     if not _same_text(doc, cur2):
         log("  写入被覆盖，重写一次")
-        res = worker.apply(mp, tl, doc, fps, media=media, backup_key=bak)
+        res = worker.apply(mp, tl, doc, fps, media=media, backup_key=bak,
+                       drop_frame=df)
         time.sleep(1.0)
         cur2 = media.GetTranscription() or {}
     fp2, segs2 = _fp(cur2)
@@ -1484,7 +1547,7 @@ def _srt_cues_from_doc(doc, fps, max_chars=12, clean=None, base_frame=0):
     #   而伴随原视频的 SRT 要 0 基（从文件开头算），这里统一减掉基准。
     #   若 doc 实际是 0 基（首条比基准还小），不减，避免出现负时间。
     segs = doc.get("segments") or []
-    base_s = float(base_frame or 0) / float(fps or 1.0)
+    base_s = _TC.frame_to_seconds(base_frame or 0, fps)
     if base_s > 0:
         try:
             first_seg = min(CHAIN.tc2s(s["start"], fps) for s in segs
@@ -1558,6 +1621,40 @@ def _folder_uids(mp, watch):
     return uids
 
 
+_CAP_WARNED = [""]
+_SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub", ".lrc", ".sbv")
+
+
+def _is_subtitle_path(path):
+    return os.path.splitext(str(path or ""))[1].lower() in _SUBTITLE_EXTS
+
+
+def _check_resolve_caps(rs):
+    """前置能力检查 → (可用?, 原因)。免费版/过旧版本提前拦住，不白跑 ASR。"""
+    is_studio = getattr(rs, "IsStudio", None)
+    if callable(is_studio):
+        try:
+            studio = bool(is_studio())
+        except Exception:
+            studio = True
+        if not studio:
+            return False, "需要 DaVinci Resolve Studio（免费版不支持写转录）"
+    gv = getattr(rs, "GetVersionString", None)
+    ver = ""
+    if callable(gv):
+        try:
+            ver = str(gv() or "").strip()
+        except Exception:
+            ver = ""
+    if ver:
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", ver)
+        if m:
+            tup = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+            if tup < (21, 1, 2):
+                return False, "Resolve 版本过旧（%s）：写转录需要 21.1.2 以上" % ver
+    return True, ""
+
+
 def run_once(rs, worker, cfg, adopt=False):
     """只处理媒体池「监视文件夹」；时间线上的素材一概不动。
 
@@ -1565,6 +1662,12 @@ def run_once(rs, worker, cfg, adopt=False):
       · 放进文件夹 = 允许转录；移出文件夹且还没转录 = 不再转录
       · 文件夹不存在会自动创建并保存（保证每个新工程都有）
     """
+    ok_cap, cap_msg = _check_resolve_caps(rs)
+    if not ok_cap:
+        if _CAP_WARNED[0] != cap_msg:
+            _CAP_WARNED[0] = cap_msg
+            log("环境不满足：%s" % cap_msg)
+        return 0, 0, {"state": cap_msg}
     pm = rs.GetProjectManager()
     proj = pm.GetCurrentProject()
     if not proj:
@@ -1601,7 +1704,9 @@ def run_once(rs, worker, cfg, adopt=False):
     #   官方开着检测算出来的标签，关了就没标签可继承。
     #    文件夹模式仍按老逻辑关掉，否则官方转录会覆盖我们写进素材的转录
     #    （实测 2 秒覆盖）。
-    if not mode_native:
+    if mode_native:
+        _restore_speaker_detection(proj)
+    else:
         _guard_speaker_detection(proj)
 
     watch = (cfg.get("watch_folder") or "").strip()
@@ -1637,18 +1742,24 @@ def run_once(rs, worker, cfg, adopt=False):
             return 0, 0, {"state": "创建监视文件夹失败", "watch_name": watch}
 
     items = resolve_io.folder_clips(folder) if mode_folder else []
+    if mode_folder:
+        # 排除导入的 SRT/VTT 等字幕文件：它们不是音视频素材，不能拿去识别
+        items = [(mi, p) for mi, p in items if not _is_subtitle_path(p)]
     watch_n = len(items)
 
     seen, todo = set(), []
     last_media, last_state = "", ""
 
-    def consider(mi, path, tl_obj, fps_use, empty_ok, source="", chain=False):
+    def consider(mi, path, tl_obj, fps_use, empty_ok, source="", chain=False,
+                 skip_uids=None):
         """判定一条素材要不要做。empty_ok=False 时，没有转录的先留着等官方。"""
         nonlocal last_media, last_state
         try:
             uid = mi.GetUniqueId() or mi.GetName()
         except Exception:
             uid = path
+        if skip_uids and uid in skip_uids:
+            return
         if uid in seen:
             return
         seen.add(uid)
@@ -1721,16 +1832,32 @@ def run_once(rs, worker, cfg, adopt=False):
         if need:
             todo.append((len(todo), mi, path, fps_use, tl_obj, why, chain))
 
+    clips_chain = (TR.all_timeline_clips(tl)
+                   if (mode_native and tl is not None) else [])
+    tl_uids = set()
+    for c in clips_chain:
+        try:
+            mi0 = c["item"].GetMediaPoolItem()
+            if mi0 is not None:
+                tl_uids.add(mi0.GetUniqueId() or mi0.GetName())
+        except Exception:
+            pass
+
     # ① 文件夹模式：放进去就转（空转录也转）
+    #    两个模式同时开时，已在当前时间线上的素材交给原生链处理，这里跳过，
+    #    避免文件夹模式先用我们的分段覆盖掉官方结构/说话人。
     if mode_folder:
         for mi, path in items:
-            consider(mi, path, None, _media_fps(mi), True, "folder")
+            consider(mi, path, None, _media_fps(mi), True, "folder",
+                     skip_uids=tl_uids or None)
 
     # ② 时间线模式 = 模式二 · 原生转录（唯一实现）：
     #    让官方先跑完，我们只换文字。旧的「预写」路径已永久下线 ——
     #    预写会让官方看到"已有转录"而不启动，段边界、说话人、逐词时间全拿不到。
+    #    时间码按时间线帧率解析/生成（Resolve 转录时间码随工程/时间线帧率），
+    #    不再按素材帧率 —— 素材与时间线帧率不同时那样会整体偏移。
     if mode_native and tl is not None:
-        clips_chain = TR.timeline_clips(tl) or TR.timeline_clips(tl, kinds=("audio",))
+        tl_fps = resolve_io.timeline_fps(tl)
         for c in clips_chain:
             try:
                 mi = c["item"].GetMediaPoolItem()
@@ -1739,12 +1866,7 @@ def run_once(rs, worker, cfg, adopt=False):
                 continue
             if mi is None:
                 continue
-            # ★ chain 模式写的是【素材源时间码】，不是时间线帧。必须用素材
-            #   自己的帧率：实测素材 25fps / 时间线 30fps 时，用 30 解析
-            #   25fps 的时间码会偏（"00:04:31:17" 差 0.11s），生成的时间码
-            #   也会被 Resolve 按 25fps 解读到错位置。
-            consider(mi, path, tl, _media_fps(mi), False, "chain",
-                     chain=True)
+            consider(mi, path, tl, tl_fps, False, "chain", chain=True)
 
     if not todo:
         if mode_folder and watch_n == 0 and last_state == "":

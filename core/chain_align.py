@@ -29,10 +29,18 @@
 不传参数则用本次实测的默认路径。
 """
 import argparse
+import bisect
 import io
 import json
 import re
 import sys
+
+try:
+    import tctime as _TC
+except ImportError:            # 独立运行/被拷走时补 core 目录
+    import os as _os
+    sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    import tctime as _TC
 
 PLACEHOLDER = "(...)"
 
@@ -40,29 +48,32 @@ PLACEHOLDER = "(...)"
 # ---------------------------------------------------------------- 时间码
 
 def tc2s(tc, fps):
-    """HH:MM:SS:FF → 秒。
+    """HH:MM:SS:FF / HH:MM:SS;FF → 真实秒数。
 
-    ★ 帧号必须用**整数时基**除，不能用 29.97。Resolve 的时间码是
-      30fps 时基（:25 就是第 25 帧），拿 29.97 去除会让 s2tc(tc2s(x))
-      回不到原值 —— 实测往返差 2 帧。
+    ★ 时间码字段用整数时基（30fps 时基 :25 就是第 25 帧），但换算成秒
+      必须用实际帧率（29.97 不是 30）：否则 1 小时素材会和 ASR 的真实秒
+      差 3.6 秒。丢帧时间码（分号）按官方规则扣除跳过的帧号。
     """
-    h, m, s, f = (int(x) for x in tc.split(":"))
-    return h * 3600 + m * 60 + s + f / float(max(1, int(round(fps))))
+    fr = _TC.tc_to_frame(tc, fps, drop_frame=None)
+    if fr is None:
+        # 保持旧调用方的异常类型（解析失败会让上层 catch Exception）
+        h, m, s, f = (int(x) for x in str(tc).split(":"))
+        return h * 3600 + m * 60 + s + f / float(max(1, int(round(fps))))
+    return _TC.frame_to_seconds(fr, fps)
 
 
-def s2tc(sec, fps):
-    """秒 → HH:MM:SS:FF。四舍五入到最近帧，防止 24.9999 掉帧。"""
+def s2tc(sec, fps, drop_frame=False):
+    """秒 → HH:MM:SS:FF（drop_frame=True 时输出分号丢帧时间码）。"""
     if sec < 0:
         sec = 0.0
-    n = max(1, int(round(fps)))
-    total = int(round(sec * n))
-    f = total % n
-    total //= n
-    s = total % 60
-    total //= 60
-    m = total % 60
-    h = total // 60
-    return "%02d:%02d:%02d:%02d" % (h, m, s, f)
+    return _TC.seconds_to_tc(sec, fps, drop_frame=drop_frame)
+
+
+def _has_df(tcs):
+    for tc in tcs or ():
+        if _TC.is_df_tc(tc):
+            return True
+    return False
 
 
 def guess_fps(segs, dur):
@@ -172,10 +183,26 @@ def kept_positions(text):
     return "".join(out), pos
 
 
+def _keep_body_char(text, i, ch):
+    """正文该不该保留这个字符：去句号，但保留英文/数字里的点号（3.5、v1.2）。
+
+    ★ 空白必须保留：英文单词靠空格分隔，以前 clean_out 连空格一起删，
+      会把 "Hello world" 拼成 "Helloworld"。中文文本一般没有空白，
+      保留空白不会改变原有结果。
+    """
+    if ch in DROP_PUNCT:
+        if (ch == "." and 0 < i < len(text) - 1
+                and text[i - 1].isdigit() and text[i + 1].isdigit()):
+            return True
+        return False
+    return True
+
+
 def clean_out(text):
-    """正文清洗：去句号、去空白，其余标点保留。"""
-    return "".join(ch for ch in (text or "")
-                   if ch not in DROP_PUNCT and not ch.isspace())
+    """正文清洗：去句号（保留小数点/版本号里的点），保留空白与其余标点。"""
+    s = text or ""
+    return "".join(ch for i, ch in enumerate(s)
+                   if _keep_body_char(s, i, ch))
 
 
 # ★ 官方「这段没人说话」的写法不止一种。实测出现过：
@@ -582,7 +609,7 @@ def _clean_timed(text, bounds):
     """
     ot, ob = [], []
     for i, ch in enumerate(text):
-        if ch in DROP_PUNCT or ch.isspace():
+        if not _keep_body_char(text, i, ch):
             continue
         ot.append(ch)
         ob.append(bounds[i] if i < len(bounds) else None)
@@ -711,11 +738,22 @@ def _cut_points(stream, bounds, heads, tails, window=60, word_bonus=0.10, diag=N
         """t 是否落在我们某个段边界附近（容差 tol 秒）。"""
         if not ob:
             return False
-        # 线性扫：ob 通常几十个，比二分更省事也够快
-        for v in ob:
-            if abs(t - v) <= tol:
-                return True
+        # 排序后只看插入点两侧最近的两个边界；与逐个 abs(t-v)<=tol 等价
+        k = bisect.bisect_left(ob, t)
+        if k < len(ob) and abs(t - ob[k]) <= tol:
+            return True
+        if k > 0 and abs(t - ob[k - 1]) <= tol:
+            return True
         return False
+
+    # ★ 性能：旧实现每个官方边界全量扫 gaps，每个间隙里又线性扫 our_bounds，
+    #   复杂度 O(边界数×字符数×块数)，长素材能拖到几十秒。
+    #   这里把"贴着我们的边界"预计算一次，按时间排序后二分出可能胜出的窗口，
+    #   再按字符位置升序复算；分数、严格 '<' 的平局规则与旧实现完全一致。
+    gnear = [_near_ours(t) for t, _p, _w in gaps]
+    torder = sorted(range(len(gaps)), key=lambda i: gaps[i][0])
+    tvals = [gaps[i][0] for i in torder]
+    total_bonus = word_bonus + (our_bonus if ob else 0.0)
 
     cuts, prev = [], 0
     for b, head, tail in zip(bounds, heads, tails):
@@ -723,14 +761,26 @@ def _cut_points(stream, bounds, heads, tails, window=60, word_bonus=0.10, diag=N
             diag["bounds"] += 1
         # ① 时间候选
         best, best_score = None, None
-        for t, p, is_word_start in gaps:
-            if p <= prev or p >= n:
-                continue
-            score = abs(t - b) - (word_bonus if is_word_start else 0.0)
-            if ob and _near_ours(t):
-                score -= our_bonus          # 我们自己的段边界：强加成
-            if best_score is None or score < best_score:
-                best_score, best = score, p
+        if prev < n - 1:
+            # 旧实现的第一个候选（p = prev + 1）给出分数上界：
+            # 窗口外 |t-b| - 全部加成 > 上界，不可能胜出或打平，可直接跳过。
+            t0, _p0, w0 = gaps[prev]
+            s0 = abs(t0 - b) - (word_bonus if w0 else 0.0)
+            if gnear[prev]:
+                s0 -= our_bonus
+            radius = max(0.0, s0 + total_bonus) + 1e-9
+            lo_i = bisect.bisect_left(tvals, b - radius)
+            hi_i = bisect.bisect_right(tvals, b + radius)
+            cand = sorted(torder[k] for k in range(lo_i, hi_i))
+            for gi in cand:
+                t, p, is_word_start = gaps[gi]
+                if p <= prev or p >= n:
+                    continue
+                score = abs(t - b) - (word_bonus if is_word_start else 0.0)
+                if gnear[gi]:
+                    score -= our_bonus      # 我们自己的段边界：强加成
+                if best_score is None or score < best_score:
+                    best_score, best = score, p
         if best is None:
             best = min(max(prev + 1, 1), n - 1)
             if diag is not None:
@@ -859,12 +909,19 @@ def struct_quality(official_segs, fps):
             max_word = max(max_word, wd)
     n = len(voiced)
     total_chars = sum(chars)
-    ratio = (n_words / total_chars) if total_chars else 0.0
+    # ★ 词/字比按「语言无关的字量」算：中文 1 字 = 1 单位，英文/数字约 5 个
+    #   字母 = 1 单位（每个 ASCII 字符 0.2）。以前直接用字符数，英文短句
+    #   （如 "Hello everyone"：2 词 / 13 字母 = 0.154）会被误判成词级缺失，
+    #   整条英文素材一个字都不换。中文的权重是 1，判据与旧版完全一致。
+    units = sum(0.2 if ch.isascii() else 1.0
+                for s in voiced
+                for ch in strip_punct(s.get("text") or ""))
+    ratio = (n_words / units) if units else 0.0
     avg_dur = sum(durs) / n
     avg_ch = total_chars / n
     m = {"voiced": n, "avg_dur": round(avg_dur, 2),
          "avg_chars": round(avg_ch, 1), "max_word": round(max_word, 2),
-         "words": n_words, "chars": total_chars,
+         "words": n_words, "chars": total_chars, "char_units": round(units, 1),
          "word_char_ratio": round(ratio, 3)}
     bad = []
     if ratio < MAX_WORD_CHAR_RATIO:
@@ -923,15 +980,12 @@ def _merge_slots(starts, ends, m):
     return groups
 
 
-def _f2tc(frames, fi):
-    """整帧号 → HH:MM:SS:FF（不经过秒，避免二次四舍五入）。"""
-    s, f = divmod(int(frames), fi)
-    m, s = divmod(s, 60)
-    h, m = divmod(m, 60)
-    return "%02d:%02d:%02d:%02d" % (h, m, s, f)
+def _f2tc(frames, fps, drop_frame=False):
+    """整帧号 → HH:MM:SS:FF / HH:MM:SS;FF（不经过秒，避免二次四舍五入）。"""
+    return _TC.frame_to_tc(frames, fps, drop_frame=drop_frame)
 
 
-def _quantize_words(words, fps, seg_start=None, seg_end=None):
+def _quantize_words(words, fps, seg_start=None, seg_end=None, drop_frame=None):
     """把词的起止时间码落到整帧，保证每词至少 1 帧且严格单调。
 
     ★ 为什么必须做：官方词槽里存在只有 1 帧的槽（单个语气词）。按比例把
@@ -947,13 +1001,19 @@ def _quantize_words(words, fps, seg_start=None, seg_end=None):
     """
     if not words:
         return words
-    fi = max(1, int(round(fps)))
+    if drop_frame is None:
+        tcs = [seg_start, seg_end]
+        for w in words:
+            tcs.extend((w.get("start"), w.get("end")))
+        drop_frame = _has_df(tcs)
 
     def fr(tc):
-        h, m, s, f = (int(x) for x in str(tc).split(":"))
-        return ((h * 60 + m) * 60 + s) * fi + f
+        n = _TC.tc_to_frame(tc, fps, drop_frame=drop_frame)
+        if n is None:
+            raise ValueError("非法时间码：%r" % (tc,))
+        return n
 
-    frames = [[fr(w["start"]), fr(w["end"])] for w in words]
+    frames = [[fr(w.get("start")), fr(w.get("end"))] for w in words]
     lo = fr(seg_start) if seg_start else frames[0][0]
     hi = fr(seg_end) if seg_end else frames[-1][1]
 
@@ -997,11 +1057,12 @@ def _quantize_words(words, fps, seg_start=None, seg_end=None):
 
     for i, w in enumerate(words):
         a, b = frames[i]
-        w["start"], w["end"] = _f2tc(a, fi), _f2tc(b, fi)
+        w["start"] = _f2tc(a, fps, drop_frame)
+        w["end"] = _f2tc(b, fps, drop_frame)
     return words
 
 
-def _split_at_punct(word, fps):
+def _split_at_punct(word, fps, drop_frame=False):
     """把一个词按标点拆成若干块，标点跟在它前面的字后面。
 
     "吧？所以" → ["吧？", "所以"]；"？一" → ["？", "一"]。
@@ -1012,9 +1073,13 @@ def _split_at_punct(word, fps):
     if not t:
         return []
     chunks, cur = [], ""
-    for ch in t:
+    for idx, ch in enumerate(t):
         cur += ch
-        if unicodedata.category(ch).startswith("P"):
+        # 英文撇号（don't / it's）是词内字符，不当作断词标点
+        apos = (ch in ("'", "\u2019") and idx > 0 and idx + 1 < len(t)
+                and t[idx - 1].isascii() and t[idx - 1].isalnum()
+                and t[idx + 1].isascii() and t[idx + 1].isalnum())
+        if unicodedata.category(ch).startswith("P") and not apos:
             chunks.append(cur)
             cur = ""
     if cur:
@@ -1029,11 +1094,12 @@ def _split_at_punct(word, fps):
         sa = a + span * acc / total
         acc += len(c)
         sb = a + span * acc / total
-        out.append({"start": s2tc(sa, fps), "end": s2tc(sb, fps), "text": c})
+        out.append({"start": s2tc(sa, fps, drop_frame),
+                    "end": s2tc(sb, fps, drop_frame), "text": c})
     return out
 
 
-def _punct_to_tail(words, fps):
+def _punct_to_tail(words, fps, drop_frame=None):
     """保证每个词的首字符不是标点：词首标点一律挪给前一个词的末尾。
 
     ★ 为什么必须做：remap_words 是按字数均分切段正文的，切点会落在标点上，
@@ -1046,9 +1112,15 @@ def _punct_to_tail(words, fps):
     这样每个词里最多只有末尾一个标点，不会出现在词首。
     """
     import unicodedata
+    if drop_frame is None:
+        tcs = []
+        for w in words or []:
+            tcs.extend((w.get("start"), w.get("end")))
+        drop_frame = _has_df(tcs)
     out = []
+    pending_lead = ""
     for w in words:
-        for piece in _split_at_punct(w, fps):
+        for piece in _split_at_punct(w, fps, drop_frame):
             t = piece.get("text") or ""
             lead = ""
             while t and unicodedata.category(t[0]).startswith("P"):
@@ -1057,11 +1129,24 @@ def _punct_to_tail(words, fps):
             if lead:
                 if out:
                     out[-1]["text"] += lead      # 归前一个词
+                elif t:
+                    t = lead + t                 # 段首没有前词：挂到后面正文
                 else:
-                    t = lead + t                 # 段首没有前词，只能自己留着
+                    pending_lead += lead         # 纯标点、后面可能还有词
+                    continue
+            if pending_lead:
+                t = pending_lead + t
+                pending_lead = ""
             if t:
                 piece["text"] = t
                 out.append(piece)
+    if pending_lead:
+        if out:
+            out[-1]["text"] += pending_lead
+        elif words:
+            w0 = dict(words[0])
+            w0["text"] = pending_lead
+            out.append(w0)
     return out
 
 
@@ -1084,20 +1169,24 @@ def _tokenize(text):
     except Exception:
         pass
     import unicodedata
-    out, buf = [], ""
-    for ch in text:
-        if unicodedata.category(ch).startswith("P"):
-            if buf:
-                out.append(buf)
-                buf = ""
-            out.append(ch)
-        else:
-            buf += ch
-            if len(buf) >= 2:
-                out.append(buf)
-                buf = ""
-    if buf:
-        out.append(buf)
+    # 极少数退路：ASCII 连续按词、中文按单字、空白挂到后一个词、标点粘前词。
+    chunks = re.findall(r"\s+|[A-Za-z0-9_+.'\u2019\-]+|[^\sA-Za-z0-9_+.'\u2019\-]", text)
+    out, pending = [], ""
+    for c in chunks:
+        if c.isspace():
+            pending += c
+            continue
+        if len(c) == 1 and unicodedata.category(c).startswith("P"):
+            if out:
+                out[-1] += pending + c
+            else:
+                out.append(pending + c)
+            pending = ""
+            continue
+        out.append(pending + c)
+        pending = ""
+    if pending and out:
+        out[-1] += pending
     return out
 
 
@@ -1154,12 +1243,19 @@ def _time_anchors(words, our_text, fps):
         wt = w.get("text") or ""
         if not wt or wt.startswith("("):
             continue
-        a, b = tc2s(w["start"], fps), tc2s(w["end"], fps)
+        # ★ 21.2.2 契约允许省略 word 的 start/end（整段无词时间或个别词缺失）。
+        #   以前直接 w["start"] 会 KeyError，把整个对齐打断；现在缺时间的词
+        #   只累计文字长度，不产生锚点，下游退回段内均分（有逐字时间仍优先用）。
+        try:
+            a, b = tc2s(w["start"], fps), tc2s(w["end"], fps)
+        except Exception:
+            acc += len(wt)
+            continue
         pts.append((acc, a))
         acc += len(wt)
         pts.append((acc, b))
         bounds.extend((a, b))
-    if acc <= 0:
+    if acc <= 0 or not pts:
         return None, []
     scale = float(len(our_text)) / acc
     return [(p * scale, t) for p, t in pts], sorted(set(bounds))
@@ -1206,7 +1302,7 @@ def _lookup(pts, x):
     return t0 + (t1 - t0) * (x - x0) / (x1 - x0)
 
 
-def _pack_lines(text, max_chars, fps, seg_start, seg_end, words=None):
+def _pack_lines(text, max_chars, fps, seg_start, seg_end, words=None, drop_frame=None):
     """按「标点切句 → 分词 → 字数装箱」生成字幕行，每行一个 word。
 
     ★ 为什么要这样（1.3.6.0 / 方案 B）：Resolve 的「从音频创建字幕」是
@@ -1224,9 +1320,12 @@ def _pack_lines(text, max_chars, fps, seg_start, seg_end, words=None):
         return []
     # ① 按标点切句，标点留在前一句末尾
     sents, cur = [], ""
-    for ch in text:
+    for idx, ch in enumerate(text):
         cur += ch
-        if unicodedata.category(ch).startswith("P"):
+        apos = (ch in ("'", "\u2019") and idx > 0 and idx + 1 < len(text)
+                and text[idx - 1].isascii() and text[idx - 1].isalnum()
+                and text[idx + 1].isascii() and text[idx + 1].isalnum())
+        if unicodedata.category(ch).startswith("P") and not apos:
             sents.append(cur)
             cur = ""
     if cur:
@@ -1260,6 +1359,9 @@ def _pack_lines(text, max_chars, fps, seg_start, seg_end, words=None):
             lines.append("".join(buf))
 
     # ③ 时间：优先用官方词时间做锚点（分段线性），没有词才退回段内匀速
+    if drop_frame is None:
+        drop_frame = _has_df([seg_start, seg_end] + [w.get("start") for w in (words or [])]
+                             + [w.get("end") for w in (words or [])])
     anchors, bounds = _time_anchors(words, text, fps)
     a = tc2s(seg_start, fps) if seg_start else 0.0
     b = tc2s(seg_end, fps) if seg_end else a + 1.0
@@ -1276,12 +1378,14 @@ def _pack_lines(text, max_chars, fps, seg_start, seg_end, words=None):
             sb = _snap_time(_lookup(anchors, j), bounds)
         else:
             sa, sb = a + span * i / n, a + span * j / n
-        out.append({"start": s2tc(sa, fps), "end": s2tc(sb, fps), "text": ln})
+        out.append({"start": s2tc(sa, fps, drop_frame),
+                    "end": s2tc(sb, fps, drop_frame), "text": ln})
         p = j
     return out
 
 
-def _word_spans(text, fps, seg_start, seg_end, words=None, our_times=None):
+def _word_spans(text, fps, seg_start, seg_end, words=None, our_times=None,
+                drop_frame=None):
     """按语义分词切词，每词一个 word，时间用逐字真实边界（其次官方词锚点）。
 
     ★ 为什么不做「行级装箱」（1.3.6.3）：装箱让 word = 一行（8~10 字），
@@ -1300,6 +1404,11 @@ def _word_spans(text, fps, seg_start, seg_end, words=None, our_times=None):
     toks = _glue(_tokenize(text))
     if not toks:
         return []
+    if drop_frame is None:
+        tcs = [seg_start, seg_end]
+        for w in words or []:
+            tcs.extend((w.get("start"), w.get("end")))
+        drop_frame = _has_df(tcs)
     a = tc2s(seg_start, fps) if seg_start else 0.0
     b = tc2s(seg_end, fps) if seg_end else a + 1.0
     span = max(1e-3, b - a)
@@ -1326,13 +1435,14 @@ def _word_spans(text, fps, seg_start, seg_end, words=None, our_times=None):
             sb = _snap_time(_lookup(anchors, j), bounds)
         else:
             sa, sb = a + span * i / n, a + span * j / n
-        out.append({"start": s2tc(sa, fps), "end": s2tc(sb, fps), "text": t})
+        out.append({"start": s2tc(sa, fps, drop_frame),
+                    "end": s2tc(sb, fps, drop_frame), "text": t})
         p = j
     return out
 
 
 def remap_words(words, text, fps, seg_start=None, seg_end=None, word_level=False,
-                our_times=None):
+                our_times=None, drop_frame=None):
     """把 text 铺回官方词槽的时间边界，返回新 words。
 
     字数 ≥ 词槽数：按各槽时长比例分字，每槽至少 1 字（高亮跟随官方节奏）
@@ -1346,14 +1456,20 @@ def remap_words(words, text, fps, seg_start=None, seg_end=None, word_level=False
     """
     if not text:
         return list(words or [])
+    if drop_frame is None:
+        tcs = [seg_start, seg_end]
+        for w in words or []:
+            tcs.extend((w.get("start"), w.get("end")))
+        drop_frame = _has_df(tcs)
     # ★ 词级模式（1.3.6.3）：语义分词 + 逐字时间/官方词锚点，保住粗剪粒度。
     #   行级装箱 _pack_lines() 保留在文件里备用，但默认不走 —— 它会把
     #   粗剪粒度从 2~3 字改粗到 8~10 字。
     if word_level:
+        spans = _word_spans(text, fps, seg_start, seg_end, words=words,
+                            our_times=our_times, drop_frame=drop_frame)
         return _quantize_words(
-            _word_spans(text, fps, seg_start, seg_end, words=words,
-                        our_times=our_times),
-            fps, seg_start, seg_end)
+            _punct_to_tail(spans, fps, drop_frame),
+            fps, seg_start, seg_end, drop_frame=drop_frame)
 
     if not words:
         return [{"text": ch} for ch in text]
@@ -1368,16 +1484,19 @@ def remap_words(words, text, fps, seg_start=None, seg_end=None, word_level=False
             sz = sizes[i]
             if p >= m:
                 break
-            out.append({"start": s2tc(starts[i], fps), "end": s2tc(ends[i], fps),
+            out.append({"start": s2tc(starts[i], fps, drop_frame),
+                        "end": s2tc(ends[i], fps, drop_frame),
                         "text": text[p:p + sz]})
             p += sz
         if p < m:                      # 兜底：余下的字挂到最后一个槽
             out[-1]["text"] += text[p:]
     else:
         for a, b in _merge_slots(starts, ends, m):
-            out.append({"start": s2tc(a, fps), "end": s2tc(b, fps), "text": text[p]})
+            out.append({"start": s2tc(a, fps, drop_frame),
+                        "end": s2tc(b, fps, drop_frame), "text": text[p]})
             p += 1
-    return _quantize_words(_punct_to_tail(out, fps), fps, seg_start, seg_end)
+    return _quantize_words(_punct_to_tail(out, fps, drop_frame), fps,
+                           seg_start, seg_end, drop_frame=drop_frame)
 
 
 # ---------------------------------------------------------------- 主对齐
@@ -1401,6 +1520,18 @@ def align(official_segs, our_segs, fps, strip=True):
                  "struct_usable": 0, "struct_why": why, "struct_metrics": qm}
         return [], ["[结构] 不可用：%s → 本次不写，保留官方原文" % why], stats
 
+    # Drop-Frame：官方时间码用分号时沿用同一格式生成词时间码
+    df = False
+    for s in official_segs or []:
+        if _TC.is_df_tc(s.get("start")) or _TC.is_df_tc(s.get("end")):
+            df = True
+            break
+        for w in s.get("words") or []:
+            if _TC.is_df_tc(w.get("start")) or _TC.is_df_tc(w.get("end")):
+                df = True
+                break
+        if df:
+            break
     # 官方段边界（秒）
     o_spans = [(tc2s(s["start"], fps), tc2s(s["end"], fps), s) for s in official_segs]
     voiced = [i for i, (_, _, s) in enumerate(o_spans) if not is_placeholder(s["text"])]
@@ -1489,7 +1620,8 @@ def align(official_segs, our_segs, fps, strip=True):
                "words": remap_words(s.get("words"), raw, fps,
                                     seg_start=s["start"], seg_end=s["end"],
                                     word_level=WORD_LEVEL,
-                                    our_times=raw_times if raw_times else None)}
+                                    our_times=raw_times if raw_times else None,
+                                    drop_frame=df)}
         if s.get("speaker"):
             seg["speaker"] = s["speaker"]
         new_segs.append(seg)

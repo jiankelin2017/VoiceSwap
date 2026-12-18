@@ -22,6 +22,7 @@ CORE = next((os.path.realpath(os.path.join(_ROOT, n)) for n in ("core", "c")
 sys.path.insert(0, CORE)
 
 import resolve_io  # noqa: E402
+import tctime as _TC  # noqa: E402
 import transcription as TR  # noqa: E402
 import retime  # noqa: E402
 import land as LAND  # noqa: E402
@@ -51,10 +52,12 @@ def main():
         log("当前没有打开的时间线")
         return 3
     fps = resolve_io.timeline_fps(tl)
-    clips = TR.timeline_clips(tl)
-    log("时间线：%s（fps %.2f，%d 个视频片段）" % (tl.GetName(), fps, len(clips)))
+    df = bool(TR.drop_frame_of(tl) or TR.drop_frame_of(proj))
+    clips = TR.all_timeline_clips(tl)
+    log("时间线：%s（fps %.2f，%d 个音视频片段，DF=%s）"
+        % (tl.GetName(), fps, len(clips), "是" if df else "否"))
     if not clips:
-        log("时间线上没有视频片段")
+        log("时间线上没有可用的音视频片段")
         return 3
 
     cues = TR.parse_srt(args.srt, fps)
@@ -62,7 +65,7 @@ def main():
         log("SRT 里没有可用条目")
         return 2
     rec, src_kept, stats = retime.retime_cues(cues, clips, fps)
-    total = cues[-1][1] / fps if cues else 0
+    total = _TC.frame_to_seconds(cues[-1][1], fps) if cues else 0
     log("源字幕 %d 条（到 %.1f 秒）→ 保留 %d 条，丢弃 %d 条，被剪断 %d 条"
         % (len(cues), total, stats["kept"], stats["dropped"], stats["split"]))
     if not rec:
@@ -105,10 +108,13 @@ def main():
         except Exception:
             media = None
         # ★ src_kept 是源 SRT 的 0 基源帧；写转录按素材 Start TC 平移
-        base_frame = TR.media_start_frame(media, fps) if media is not None else 0
-        doc = retime.build_doc(src_kept, fps, base_frame=base_frame)
+        base_frame = (TR.media_start_frame(media, fps, df)
+                      if media is not None else 0)
+        doc = retime.build_doc(src_kept, fps, base_frame=base_frame,
+                               drop_frame=df)
         res = TR.inject_doc(mp, tl, doc, fps, backup_key=args.srt,
-                            media=media, skipped=stats["dropped"], log=log)
+                            media=media, skipped=stats["dropped"], log=log,
+                            drop_frame=df)
         if res.get("ok"):
             log("转录已重建：%d 段 / %d 词" % (res["segments"], res["words"]))
         else:

@@ -608,11 +608,11 @@ def _target(media="", timeline=False):
     import transcription as TR
     proj, mp, tl = RT._connect()
     if media:
-        clip = RT._find_media(mp, media)
+        clip, merr = RT._find_media_ex(mp, media)
         if clip is None:
-            raise SystemExit("媒体池里找不到素材：%s" % media)
+            raise SystemExit(merr)
     else:
-        clips = TR.timeline_clips(tl) or TR.timeline_clips(tl, kinds=("audio",))
+        clips = TR.all_timeline_clips(tl)
         if not clips:
             raise SystemExit("当前时间线上没有片段，也没有指定 --media。")
         clip = clips[0]["item"].GetMediaPoolItem()

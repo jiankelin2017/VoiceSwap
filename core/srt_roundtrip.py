@@ -41,6 +41,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from chain_align import is_placeholder, remap_words, s2tc  # noqa: E402
+import tctime as _TC  # noqa: E402
 import transcription as TR  # noqa: E402
 from transcription import parse_srt, tc_to_frame  # noqa: E402
 
@@ -75,23 +76,45 @@ def _walk_clips(mp):
     return out
 
 
-def _find_media(mp, name):
-    """按名字找素材；给的是 22 也认 22.mp4。"""
+def _find_media_ex(mp, name):
+    """按名字找素材 → (媒体项, 错误说明)。给的是 22 也认 22.mp4。
+
+    ★ 同名素材不猜：写回 Resolve 转录不可撤销，媒体池里有两个同名素材
+      （不同文件/不同文件夹）时返回 None 并说明，否则可能把字写到另一个素材上。
+    """
     clips = _walk_clips(mp)
+    exact = []
     for c in clips:
         try:
             if c.GetName() == name:
-                return c
+                exact.append(c)
         except Exception:
             continue
+    if len(exact) == 1:
+        return exact[0], ""
+    if len(exact) > 1:
+        return None, ("媒体池里有 %d 个同名素材「%s」，无法确定是哪一个；"
+                      "请先在媒体池里重命名或用完整不重名的素材名" % (len(exact), name))
     stem = os.path.splitext(name)[0]
+    hits = []
     for c in clips:
         try:
             if os.path.splitext(c.GetName())[0] == stem:
-                return c
+                hits.append(c)
         except Exception:
             continue
-    return None
+    if len(hits) == 1:
+        return hits[0], ""
+    if len(hits) > 1:
+        return None, ("媒体池里有 %d 个同名素材（不含扩展名）匹配「%s」，无法确定是哪一个"
+                      % (len(hits), name))
+    return None, "媒体池里找不到素材：%s" % name
+
+
+def _find_media(mp, name):
+    """按名字找素材；给的是 22 也认 22.mp4。同名多个时返回 None（拒绝猜测）。"""
+    clip, _err = _find_media_ex(mp, name)
+    return clip
 
 
 def _tr_fps(clip, tl=None):
@@ -103,7 +126,8 @@ def _tr_fps(clip, tl=None):
     """
     if tl is not None:
         try:
-            f = float(tl.GetSetting("timelineFrameRate") or 0)
+            raw = str(tl.GetSetting("timelineFrameRate") or "").strip()
+            f = float(raw.split()[0]) if raw else 0.0
             if 1 < f < 240:
                 return f
         except Exception:
@@ -120,6 +144,26 @@ def _tr_fps(clip, tl=None):
     return DEFAULT_FPS
 
 
+def _doc_has_df(doc):
+    """doc 的时间码是否使用 Drop-Frame 分号（HH:MM:SS;FF）。"""
+    for s in (doc or {}).get("segments") or []:
+        if _TC.is_df_tc(s.get("start")) or _TC.is_df_tc(s.get("end")):
+            return True
+        for w in s.get("words") or []:
+            if isinstance(w, dict) and (_TC.is_df_tc(w.get("start"))
+                                        or _TC.is_df_tc(w.get("end"))):
+                return True
+    return False
+
+
+def _tc_frame(tc, fps, drop_frame=None):
+    """按时间码自身分隔符识别 DF/NDF 解析成帧号。"""
+    if tc is None or (isinstance(tc, str) and not tc.strip()):
+        return None
+    df = True if _TC.is_df_tc(tc) else drop_frame
+    return tc_to_frame(tc, fps, drop_frame=df)
+
+
 def _safe_name(s):
     for ch in '\\/:*?"<>|':
         s = s.replace(ch, "_")
@@ -131,9 +175,9 @@ def export_from_resolve(name="", srt_path="", fps=0, timeline=False, quiet=False
     proj, mp, tl = _connect()
     targets = []
     if timeline:
-        clips = TR.timeline_clips(tl) or TR.timeline_clips(tl, kinds=("audio",))
+        clips = TR.all_timeline_clips(tl)
         if not clips:
-            raise SystemExit("当前时间线上没有视频/音频片段。")
+            raise SystemExit("当前时间线上没有带素材的音频/视频片段。")
         seen = set()
         for c in clips:
             try:
@@ -143,19 +187,22 @@ def export_from_resolve(name="", srt_path="", fps=0, timeline=False, quiet=False
             if mi is None:
                 continue
             try:
-                nm = mi.GetName()
+                uid = mi.GetUniqueId() or mi.GetName()
             except Exception:
+                try:
+                    uid = mi.GetName()
+                except Exception:
+                    uid = id(mi)
+            if uid in seen:
                 continue
-            if nm in seen:
-                continue
-            seen.add(nm)
+            seen.add(uid)
             targets.append(mi)
     else:
         if not name:
             raise SystemExit("没给素材名：用 --media 22.mp4 或 --timeline 导整条时间线。")
-        mi = _find_media(mp, name)
+        mi, merr = _find_media_ex(mp, name)
         if mi is None:
-            raise SystemExit("媒体池里找不到素材：%s" % name)
+            raise SystemExit(merr)
         targets.append(mi)
 
     out = []
@@ -175,7 +222,8 @@ def export_from_resolve(name="", srt_path="", fps=0, timeline=False, quiet=False
         if not path:
             os.makedirs(SRT_DIR, exist_ok=True)
             path = os.path.join(SRT_DIR, _safe_name(os.path.splitext(nm)[0]) + ".srt")
-        srt, side, n = export_doc(doc, path, f, source=nm)
+        srt, side, n = export_doc(doc, path, f, source=nm,
+                                  drop_frame=_doc_has_df(doc))
         nch = sum(len(s.get("text") or "") for s in doc.get("segments") or [])
         out.append((srt, side, n, nm))
         if not quiet:
@@ -212,21 +260,24 @@ def media_file(name):
 
 
 def _frame_to_srt(frame, fps):
-    """帧 → SRT 时间戳 HH:MM:SS,mmm。"""
-    ms = int(round(frame / float(fps) * 1000.0))
+    """帧 → SRT 时间戳 HH:MM:SS,mmm（NTSC 帧率按真实秒换算）。"""
+    ms = int(round(_TC.frame_to_seconds(frame, fps) * 1000.0))
     h, ms = divmod(ms, 3600000)
     m, ms = divmod(ms, 60000)
     s, ms = divmod(ms, 1000)
     return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
 
 
-def export_doc(doc, srt_path, fps=DEFAULT_FPS, source=""):
+def export_doc(doc, srt_path, fps=DEFAULT_FPS, source="", drop_frame=None):
     """doc → srt + 伴生 json。返回 (srt_path, sidecar_path, 段数)。"""
+    if drop_frame is None:
+        drop_frame = _doc_has_df(doc)
+    df = bool(drop_frame)
     segs = doc.get("segments") or []
     lines, side = [], []
     for i, s in enumerate(segs, 1):
-        sf = tc_to_frame(s["start"], fps)
-        ef = tc_to_frame(s["end"], fps)
+        sf = _tc_frame(s["start"], fps, df)
+        ef = _tc_frame(s["end"], fps, df)
         if sf is None or ef is None:
             raise SystemExit("段%d 时间码无法解析：%s / %s" % (i - 1, s["start"], s["end"]))
         text = (s.get("text") or "").strip()
@@ -240,20 +291,20 @@ def export_doc(doc, srt_path, fps=DEFAULT_FPS, source=""):
         f.write("\n".join(lines))
     sidecar = srt_path + ".speakers.json"
     with io.open(sidecar, "w", encoding="utf-8") as f:
-        json.dump({"language": doc.get("language") or "zh-CN", "fps": fps,
-                   "source": source, "segments": side}, f,
+        json.dump({"language": doc.get("language") or "", "fps": fps,
+                   "drop_frame": df, "source": source, "segments": side}, f,
                   ensure_ascii=False, indent=1)
     return srt_path, sidecar, len(segs)
 
 
 # ---------------------------------------------------------------- 导入
 
-def _speaker_by_overlap(sf, ef, side_segs, fps):
+def _speaker_by_overlap(sf, ef, side_segs, fps, drop_frame=None):
     """条数变了时的兜底：按时间重叠最多的那段取说话人。"""
     best, best_ov = "", 0
     for s in side_segs:
-        a = tc_to_frame(s["start"], fps)
-        b = tc_to_frame(s["end"], fps)
+        a = _tc_frame(s["start"], fps, drop_frame)
+        b = _tc_frame(s["end"], fps, drop_frame)
         if a is None or b is None:
             continue
         ov = min(ef, b) - max(sf, a)
@@ -262,7 +313,7 @@ def _speaker_by_overlap(sf, ef, side_segs, fps):
     return best
 
 
-def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
+def import_srt(srt_path, sidecar_path, fps=None, out_path=None, drop_frame=None):
     """srt（+ 伴生）→ doc。返回 (doc, 报告 dict)。"""
     side = None
     if sidecar_path and os.path.exists(sidecar_path):
@@ -270,6 +321,10 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
             side = json.load(f)
         fps = fps or side.get("fps") or DEFAULT_FPS
     fps = fps or DEFAULT_FPS
+    if drop_frame is None:
+        drop_frame = bool((side or {}).get("drop_frame")) if side else False
+    df = bool(drop_frame)
+    real = _TC.real_fps(fps)
 
     cues = parse_srt(srt_path, fps)
     side_segs = (side or {}).get("segments") or []
@@ -284,8 +339,8 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
     if same_count:
         bad = []
         for i, (sf, ef, _t) in enumerate(cues):
-            bs = tc_to_frame(side_segs[i].get("start"), fps)
-            be = tc_to_frame(side_segs[i].get("end"), fps)
+            bs = _tc_frame(side_segs[i].get("start"), fps, df)
+            be = _tc_frame(side_segs[i].get("end"), fps, df)
             if bs is None or be is None:
                 continue
             if abs(sf - bs) > 2 or abs(ef - be) > 2:
@@ -305,24 +360,25 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
             speaker = base.get("speaker") or ""
             words = base.get("words") or []
         else:
-            start, end = s2tc(sf / float(fps), fps), s2tc(ef / float(fps), fps)
-            speaker = _speaker_by_overlap(sf, ef, side_segs, fps)
+            start, end = s2tc(sf / real, fps, df), s2tc(ef / real, fps, df)
+            speaker = _speaker_by_overlap(sf, ef, side_segs, fps, df)
             # ★ 没有官方词槽时也要给出时间码：以前 words=[]，
             #   remap_words 会退回"每字一个【无时间】word"，
             #   而 transcription.validate 要求每个 word 都有合法时间码 →
             #   降级路径 100% 失败，报的还是"第 N 段时间码非法"，指不到真因。
             #   这里按整段均分造逐字词槽（有起始有结束），降级路径才真能用。
             n_ch = max(1, len(text))
-            seg0 = sf / float(fps)                 # 段起点（秒）
-            step = (ef - sf) / float(fps) / float(n_ch)
+            seg0 = sf / real                       # 段起点（秒）
+            step = (ef - sf) / real / float(n_ch)
             words = []
             for k in range(n_ch):
                 a0 = seg0 + step * k
                 a1 = seg0 + step * (k + 1)
-                words.append({"start": s2tc(a0, fps), "end": s2tc(a1, fps),
+                words.append({"start": s2tc(a0, fps, df), "end": s2tc(a1, fps, df),
                               "text": ""})
         seg = {"start": start, "end": end, "text": text,
-               "words": remap_words(words, text, fps) if not is_placeholder(text) else
+               "words": remap_words(words, text, fps, drop_frame=df)
+                        if not is_placeholder(text) else
                         (words or [{"text": text}])}
         if speaker:
             seg["speaker"] = speaker
@@ -330,9 +386,13 @@ def import_srt(srt_path, sidecar_path, fps=None, out_path=None):
             no_speaker += 1
         segs.append(seg)
 
-    doc = {"language": (side or {}).get("language") or "zh-CN", "segments": segs}
+    # 没有伴生文件（或伴生没记语言）时不写 language：保留 Resolve 当前工程语言设置
+    doc = {"segments": segs}
+    lang = (side or {}).get("language")
+    if lang:
+        doc["language"] = lang
     report = {"cues": len(cues), "side": len(side_segs), "same_count": same_count,
-              "fps": fps, "no_speaker": no_speaker}
+              "fps": fps, "drop_frame": df, "no_speaker": no_speaker}
     if out_path:
         with io.open(out_path, "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False, indent=1)
@@ -379,9 +439,9 @@ def apply_to_resolve(doc, clip_name, fps=0, refresh_state=True):
     import statefile
 
     proj, mp, tl = _connect()
-    clip = _find_media(mp, clip_name)
+    clip, merr = _find_media_ex(mp, clip_name)
     if clip is None:
-        print("媒体池里找不到素材：%s" % clip_name)
+        print(merr)
         return False
     name = clip.GetName()
     f = fps or _tr_fps(clip, tl)
@@ -390,14 +450,37 @@ def apply_to_resolve(doc, clip_name, fps=0, refresh_state=True):
     use_tl = None
     try:
         names = set()
-        for c in (TR.timeline_clips(tl) or []):
+        for c in (TR.all_timeline_clips(tl) or []):
             mi = c["item"].GetMediaPoolItem()
             if mi is not None:
-                names.add(mi.GetName())
-        if tl is not None and names == {name}:
+                try:
+                    names.add(mi.GetUniqueId() or mi.GetName())
+                except Exception:
+                    names.add(mi.GetName())
+        try:
+            clip_uid = clip.GetUniqueId() or name
+        except Exception:
+            clip_uid = name
+        if tl is not None and names == {clip_uid}:
             use_tl = tl
     except Exception:
         use_tl = None
+
+    # 时间码格式跟素材 Start TC 对齐（DF 素材用分号、NDF 用冒号），帧号不变
+    try:
+        start_tc = str(clip.GetClipProperty("Start TC") or "").strip()
+    except Exception:
+        start_tc = ""
+    if start_tc:
+        target_df = _TC.is_df_tc(start_tc)
+    else:
+        target_df = _doc_has_df(doc)
+        if not target_df:
+            try:
+                target_df = bool(TR.drop_frame_of(tl) or TR.drop_frame_of(proj))
+            except Exception:
+                target_df = False
+    doc = TR.format_doc_tc(doc, f, target_df)
 
     # ★ 备份要落在项目 state 目录里：以前不传 backup_key，
     #   inject_doc 用默认值 "transcription"，写出来的是【当前工作目录】下的
@@ -410,7 +493,7 @@ def apply_to_resolve(doc, clip_name, fps=0, refresh_state=True):
     except OSError:
         pass
     res = TR.inject_doc(mp, use_tl, doc, f, media=clip, backup_key=bak_key,
-                         log=print)
+                         log=print, drop_frame=target_df)
     if not res.get("ok"):
         print("写入失败：%s" % (res.get("err") or "未知原因"))
         return False

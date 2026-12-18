@@ -26,7 +26,8 @@ class Sink:
     def reason(self):
         return ""
 
-    def apply(self, mp, tl, doc, fps, media=None, backup_key=None, log=print):
+    def apply(self, mp, tl, doc, fps, media=None, backup_key=None, log=print,
+              drop_frame=None):
         raise NotImplementedError
 
 
@@ -39,9 +40,10 @@ class ApiSink(Sink):
     def available(self):
         return True
 
-    def apply(self, mp, tl, doc, fps, media=None, backup_key=None, log=print):
+    def apply(self, mp, tl, doc, fps, media=None, backup_key=None, log=print,
+              drop_frame=None):
         return TR.inject_doc(mp, tl, doc, fps, backup_key=backup_key,
-                             media=media, log=log)
+                             media=media, log=log, drop_frame=drop_frame)
 
 
 _REGISTRY = {c.name: c for c in (ApiSink,)}

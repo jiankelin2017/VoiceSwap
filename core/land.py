@@ -68,10 +68,55 @@ def _ensure_track(tl, log=print):
     if n2 <= n:
         return 0, False
     try:
-        tl.SetTrackName("subtitle", n2, TRACK_NAME)
-    except Exception:
-        pass
+        named = tl.SetTrackName("subtitle", n2, TRACK_NAME)
+        if named is False:
+            log("[land] ⚠ 字幕轨命名返回 False（S%d 仍会落字幕，但下次可能新建重复轨）" % n2)
+    except Exception as e:
+        log("[land] 字幕轨命名失败：%s（S%d 仍会落字幕）" % (e, n2))
     return n2, True
+
+
+def _pool_item_by_path(mp, path):
+    """按磁盘路径找媒体池里已存在的项（ImportMedia 对已存在路径返回 []）。"""
+    target = os.path.normcase(os.path.abspath(path))
+    base = os.path.basename(path)
+    try:
+        root = mp.GetRootFolder()
+    except Exception:
+        return None
+    if root is None:
+        return None
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        if folder is None:
+            continue
+        try:
+            clips = folder.GetClipList() or []
+        except Exception:
+            clips = []
+        for mi in clips:
+            try:
+                p = str(mi.GetClipProperty("File Path") or "").strip()
+            except Exception:
+                p = ""
+            if p:
+                try:
+                    if os.path.normcase(os.path.abspath(p)) == target:
+                        return mi
+                except Exception:
+                    pass
+            else:
+                try:
+                    if (mi.GetName() or "") == base:
+                        return mi
+                except Exception:
+                    pass
+        try:
+            stack.extend(folder.GetSubFolderList() or [])
+        except Exception:
+            pass
+    return None
 
 
 def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
@@ -106,6 +151,7 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
         except Exception:
             before[i] = True
 
+    prev_tc = None
     try:
         # 只启用目标轨：AppendToTimeline 才会落进它
         for i in range(1, n + 1):
@@ -121,6 +167,10 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
         #   MoveItems 校正不能简化成 recordFrame。
         import time as _t
         try:
+            prev_tc = tl.GetCurrentTimecode()
+        except Exception:
+            prev_tc = None
+        try:
             start_tc = tl.GetStartTimecode()
             tl.SetCurrentTimecode(start_tc)
             _t.sleep(0.15)
@@ -133,8 +183,26 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
         #   原来是"先删旧字幕、再导入" —— 导入失败时用户原来那轨字幕
         #   已经没了（轨子被清空，而新的一条也没落上）。
         #   导入成功再清：失败就保持原样，破坏性动作放在最后一步。
-        got = mp.ImportMedia([srt_path]) or []
-        if not got:
+        # ★ 导入时临时切回原媒体池文件夹：ImportMedia 会导入到"当前文件夹"，
+        #   如果用户正好停在监视文件夹里，SRT 会被丢进去当素材扫描。
+        cur_folder = None
+        try:
+            cur_folder = mp.GetCurrentFolder()
+        except Exception:
+            cur_folder = None
+        try:
+            got = mp.ImportMedia([srt_path]) or []
+        except Exception:
+            got = []
+        finally:
+            if cur_folder is not None:
+                try:
+                    mp.SetCurrentFolder(cur_folder)
+                except Exception:
+                    pass
+        # 已存在于媒体池的 SRT 路径 ImportMedia 会返回 []：按 File Path 复用现有项
+        item = got[0] if got else _pool_item_by_path(mp, srt_path)
+        if item is None:
             out["err"] = "SRT 导入媒体池失败（原来的字幕没动）"
             return out
 
@@ -157,7 +225,7 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
                 log("[land] " + out["err"])
                 return out
 
-        added = mp.AppendToTimeline([{"mediaPoolItem": got[0]}]) or []
+        added = mp.AppendToTimeline([{"mediaPoolItem": item}]) or []
         out["placed"] = len(added)
         out["total"] = len(tl.GetItemListInTrack("subtitle", target) or [])
         out["ok"] = out["total"] > 0
@@ -207,6 +275,12 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
                 continue
             try:
                 tl.SetTrackEnable("subtitle", i, v)
+            except Exception:
+                pass
+        # 还原落轨前的播放头位置（Playhead 只是临时钉到起点）
+        if prev_tc is not None:
+            try:
+                tl.SetCurrentTimecode(prev_tc)
             except Exception:
                 pass
     return out

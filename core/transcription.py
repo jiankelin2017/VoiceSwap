@@ -25,6 +25,11 @@ import json
 import os
 import re
 
+try:
+    import tctime as _TC
+except ImportError:            # 被单独拷走时退回相对目录
+    from . import tctime as _TC
+
 SENT_END = "。！？!?…"
 _PUNCT = set(SENT_END + "，,、；;：:（）()《》【】〈〉“”‘’\"'…—·,.!?")
 _PUNCT_STRIP = re.compile("[" + re.escape("".join(sorted(_PUNCT))) + "]+")
@@ -90,12 +95,16 @@ def _sec(x):
 
 
 # ── 时间线 → 源时间映射 ─────────────────────────────────────────────
-def timeline_clips(tl, kinds=("video",)):
+def timeline_clips(tl, kinds=("video",), require_media=False, dedupe=False):
     """列出时间线片段：rec0/rec1/src0/speed/item。按 rec0 排序。
 
     kinds 默认只扫视频轨；纯音频项目传 ("audio",)。
+    require_media=True：跳过取不到媒体池项的片段（标题/生成器/调整层等，
+    它们没有可替换的素材转录，留着会挡住同时间线的音频轨）。
+    dedupe=True：视频与链接音频指向同一素材且时间范围相同时只留一条。
     """
     clips = []
+    seen = set()
     for kind in kinds:
         try:
             n = tl.GetTrackCount(kind) or 0
@@ -107,6 +116,14 @@ def timeline_clips(tl, kinds=("video",)):
             except Exception:
                 items = []
             for it in items:
+                mi = None
+                if require_media:
+                    try:
+                        mi = it.GetMediaPoolItem()
+                    except Exception:
+                        mi = None
+                    if mi is None:
+                        continue
                 try:
                     sp = it.GetSpeed()
                     if isinstance(sp, dict):      # 21.x 返回 {'Percentage':..,'PitchCorrection':..}
@@ -117,18 +134,40 @@ def timeline_clips(tl, kinds=("video",)):
                 if speed <= 0:
                     speed = 1.0
                 try:
-                    clips.append({
+                    c = {
                         "rec0": int(round(float(it.GetStart() or 0))),
                         "rec1": int(round(float(it.GetEnd() or 0))),
                         "src0": int(round(float(it.GetSourceStartFrame() or 0))),
                         "speed": speed,
                         "name": it.GetName() or "",
                         "item": it,
-                    })
+                    }
+                    if dedupe:
+                        uid = ""
+                        if require_media and mi is not None:
+                            try:
+                                uid = mi.GetUniqueId() or mi.GetName()
+                            except Exception:
+                                uid = c["name"]
+                        key = (uid or c["name"], c["rec0"], c["rec1"], c["src0"], c["speed"])
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    clips.append(c)
                 except Exception:
                     continue
     clips.sort(key=lambda c: c["rec0"])
     return clips
+
+
+def all_timeline_clips(tl):
+    """视频 + 音频轨上有媒体池素材的片段（去重、跳过标题/生成器等）。
+
+    原生转录、导回字幕、重计时都该用它：只扫视频轨会在「V1 是标题、
+    A1 才是有声素材」或纯音频时间线上漏掉整条语音。
+    """
+    return timeline_clips(tl, kinds=("video", "audio"),
+                          require_media=True, dedupe=True)
 
 
 
@@ -163,22 +202,83 @@ def map_to_source(cues, clips):
 
 
 # ── 组段 + 时间码 ───────────────────────────────────────────────────
-def fmt_tc(frame, fps):
-    f = max(0, int(round(frame)))
-    n = max(1, int(round(fps)))
-    return TC_FMT % (f // (3600 * n) % 100, f // (60 * n) % 60,
-                     f // n % 60, f % n)
+def fmt_tc(frame, fps, drop_frame=False):
+    """帧号 → Resolve 时间码。29.97/59.94 丢帧时输出 HH:MM:SS;FF。"""
+    return _TC.frame_to_tc(frame, fps, drop_frame=drop_frame)
 
 
-def tc_to_frame(tc, fps):
+def tc_to_frame(tc, fps, drop_frame=None):
+    """HH:MM:SS:FF / HH:MM:SS;FF → 帧号。非法返回 None。"""
+    return _TC.tc_to_frame(tc, fps, drop_frame=drop_frame)
+
+
+def drop_frame_of(obj):
+    """读工程/时间线的 Drop-Frame 开关（'0'/'1'，见官方 ProjectSettings）。
+
+    对象可以是 Project 或 Timeline；查询失败一律当 False，不抛异常。
+    """
+    if obj is None:
+        return False
+    val = None
     try:
-        h, m, s, f = [int(x) for x in str(tc).split(":")]
+        if hasattr(obj, "GetSetting"):
+            val = obj.GetSetting("timelineDropFrameTimecode")
     except Exception:
-        return None
-    return ((h * 60 + m) * 60 + s) * max(1, int(round(fps))) + f
+        val = None
+    if val is None or str(val).strip() == "":
+        try:
+            if hasattr(obj, "GetSettings"):
+                d = obj.GetSettings() or {}
+                if isinstance(d, dict):
+                    val = d.get("timelineDropFrameTimecode")
+        except Exception:
+            val = None
+    return str(val or "").strip().lower() in ("1", "true", "yes", "df", "on")
 
 
-def media_start_frame(media, fps):
+def format_doc_tc(doc, fps, drop_frame=False):
+    """把 doc 里所有段/词时间码统一成指定 DF/NDF 格式（帧号不变）。
+
+    用途：项目 DF 设置与 doc 当前时间码格式不一致时（例如从 NDF 伴生文件
+    导回 DF 工程），写前统一成 Resolve 期望的格式，避免 SetTranscription
+    把时间码按另一种规则解读导致整体错位。
+    """
+    def _cv(tc):
+        if tc is None or (isinstance(tc, str) and not tc.strip()):
+            return tc
+        fr = tc_to_frame(tc, fps, drop_frame=None)
+        if fr is None:
+            return tc
+        return fmt_tc(fr, fps, bool(drop_frame))
+
+    out = {}
+    for k, v in (doc or {}).items():
+        if k != "segments":
+            out[k] = v
+    segs = []
+    for sg in (doc or {}).get("segments") or []:
+        ns = dict(sg)
+        for k in ("start", "end"):
+            if k in ns:
+                ns[k] = _cv(ns[k])
+        if isinstance(ns.get("words"), list):
+            nw = []
+            for w in ns["words"]:
+                if isinstance(w, dict):
+                    w2 = dict(w)
+                    for k in ("start", "end"):
+                        if k in w2:
+                            w2[k] = _cv(w2[k])
+                    nw.append(w2)
+                else:
+                    nw.append(w)
+            ns["words"] = nw
+        segs.append(ns)
+    out["segments"] = segs
+    return out
+
+
+def media_start_frame(media, fps, drop_frame=False):
     """素材源时间码基准：Start TC 对应的帧号（0 = 从 00:00:00:00 起算）。
 
     ★ 21.2.2 官方文档「Setting a Transcription」与 SKILLS 都写明：转录的
@@ -187,6 +287,8 @@ def media_start_frame(media, fps):
       都是【文件 0 帧】基准（真机实测：Start TC=01:00:00:00 的素材放进
       01:00:00:00 的时间线，GetSourceStartFrame() 仍然是 0）。
       写回转录前要加上这个基准；从转录生成给人看的 SRT 时再减回去。
+    ★ Drop-Frame：Start TC 字符串自带分号时按丢帧换算；工程是 DF 但
+      返回了冒号格式时由调用方传 drop_frame=True。
     """
     if media is None:
         return 0
@@ -194,7 +296,10 @@ def media_start_frame(media, fps):
         tc = str(media.GetClipProperty("Start TC") or "").strip()
     except Exception:
         tc = ""
-    f = tc_to_frame(tc, fps) if tc else None
+    f = None
+    if tc:
+        df = True if _TC.is_df_tc(tc) else (True if drop_frame else None)
+        f = tc_to_frame(tc, fps, drop_frame=df)
     if f is None or f < 0:
         return 0
     return int(f)
@@ -337,39 +442,58 @@ def split_tokens(text):
     out = []
     buf_ascii = ""
     buf_cjk = ""
+    pending = []                     # 还没挂到词上的空白（英文/中英混排的词间隔）
+
+    def take_space():
+        sp = "".join(pending)
+        del pending[:]
+        return sp
 
     def flush_cjk():
         nonlocal buf_cjk
         if buf_cjk:
-            out.extend(_cut_cjk(buf_cjk))
+            chunks = _cut_cjk(buf_cjk)
             buf_cjk = ""
+            if chunks:
+                chunks[0] = take_space() + chunks[0]
+                out.extend(chunks)
 
     def flush_ascii():
         nonlocal buf_ascii
         if buf_ascii:
-            out.append(buf_ascii)
+            out.append(take_space() + buf_ascii)
             buf_ascii = ""
 
-    for ch in text:
-        if ch.isascii() and (ch.isalnum() or ch in "_+-."):
+    role = len(text)
+    for idx, ch in enumerate(text):
+        nxt = text[idx + 1] if idx + 1 < role else ""
+        # 英文撇号（don't / it's / l'homme）是词内字符，不能当标点把词拆开
+        if (ch in ("'", "\u2019") and buf_ascii and nxt
+                and nxt.isascii() and nxt.isalnum()):
+            buf_ascii += ch
+        elif ch.isascii() and (ch.isalnum() or ch in "_+-."):
             flush_cjk()
             buf_ascii += ch
         elif ch.isspace():
             flush_cjk()
             flush_ascii()
+            pending.append(ch)
         elif ch in _PUNCT:
             # ★ 标点粘到前一个词上：单独一个"。"当 word 会被 Resolve 拒收
             flush_cjk()
             flush_ascii()
+            sp = take_space()
             if out:
-                out[-1] += ch
+                out[-1] += sp + ch
             else:
-                buf_ascii += ch
+                buf_ascii += sp + ch
         else:
             flush_ascii()
             buf_cjk += ch
     flush_cjk()
     flush_ascii()
+    if pending and out:
+        out[-1] += "".join(pending)
     return out
 
 
@@ -407,8 +531,52 @@ def _tokens_with_times(sf, ef, text):
 RESOLVE_SEG_GAP_SEC = 1.0
 
 
+_DOC_LANGS = {
+    "chinese": "zh-CN", "mandarin": "zh-CN", "zh": "zh-CN", "zh-cn": "zh-CN",
+    "zh-hans": "zh-CN", "中文": "zh-CN", "普通话": "zh-CN", "国语": "zh-CN",
+    "cantonese": "zh-HK", "yue": "zh-HK", "zh-hk": "zh-HK", "粤语": "zh-HK",
+    "zh-hant": "zh-TW", "zh-tw": "zh-TW",
+    "english": "en-US", "en": "en-US", "en-us": "en-US", "en-gb": "en-GB",
+    "英文": "en-US", "英语": "en-US",
+    "japanese": "ja-JP", "ja": "ja-JP", "日语": "ja-JP",
+    "korean": "ko-KR", "ko": "ko-KR", "韩语": "ko-KR",
+    "french": "fr-FR", "fr": "fr-FR", "german": "de-DE", "de": "de-DE",
+    "spanish": "es-ES", "es": "es-ES", "russian": "ru-RU", "ru": "ru-RU",
+    "portuguese": "pt-BR", "pt": "pt-BR", "italian": "it-IT", "it": "it-IT",
+    "arabic": "ar-SA", "ar": "ar-SA", "turkish": "tr-TR", "tr": "tr-TR",
+    "vietnamese": "vi-VN", "vi": "vi-VN", "thai": "th-TH", "th": "th-TH",
+    "indonesian": "id-ID", "id": "id-ID", "hindi": "hi-IN", "hi": "hi-IN",
+    "dutch": "nl-NL", "nl": "nl-NL", "polish": "pl-PL", "pl": "pl-PL",
+}
+_AUTO_LANGS = {"auto", "自动", "自动识别", "自动检测"}
+
+
+def doc_language(lang, default="zh-CN"):
+    """把 asr_lang / Qwen 语言名规范成 Resolve 转录 doc 的 BCP-47 写法。
+
+    文件夹模式写出的 doc 以前一律标 zh-CN，即使用户把识别语言设成 English
+    也一样；Resolve 读回后语言元数据与正文不符。认不出的值回 default
+    （不抛异常；Auto/空也回 default）。
+    """
+    s = str(lang or "").strip()
+    if not s:
+        return default
+    low = s.lower().replace("_", "-")
+    if low in _AUTO_LANGS:
+        return default
+    if low in _DOC_LANGS:
+        return _DOC_LANGS[low]
+    if re.match(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$", s):
+        parts = s.split("-")
+        if len(parts) == 2:
+            tail = parts[1].upper() if len(parts[1]) == 2 and parts[1].isalpha() else parts[1]
+            return parts[0].lower() + "-" + tail
+        return s.lower()
+    return default
+
+
 def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN",
-              tokenize=True, strip_punct=False, base_frame=0):
+              tokenize=True, strip_punct=False, base_frame=0, drop_frame=False):
     """[(起始帧, 结束帧, 文本)] → SetTranscription 要的 dict。
 
     ★ 换段只按「停顿 ≥ gap（默认 1 秒）」一条规则。
@@ -442,21 +610,21 @@ def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN"
                 for s2, e2, t2 in _tokens_with_times(sf, ef, text):
                     if strip_punct:
                         t2 = strip_punctuation(t2)
-                        if not t2:
-                            continue        # 只剩标点：整词丢掉，时间轴不受影响
+                        if not t2.strip():
+                            continue        # 只剩标点/空白：整词丢掉，时间轴不受影响
                     if s2 < prev_end:
                         s2 = prev_end
                     if e2 <= s2:
                         e2 = s2 + 1
-                    words.append({"start": fmt_tc(s2 + base_frame, fps),
-                                  "end": fmt_tc(e2 + base_frame, fps), "text": t2})
+                    words.append({"start": fmt_tc(s2 + base_frame, fps, drop_frame),
+                                  "end": fmt_tc(e2 + base_frame, fps, drop_frame), "text": t2})
                     prev_end = e2
             else:
                 wt = strip_punctuation(text) if strip_punct else text
-                if not wt:
+                if not wt.strip():
                     continue
-                words.append({"start": fmt_tc(sf + base_frame, fps),
-                              "end": fmt_tc(ef + base_frame, fps),
+                words.append({"start": fmt_tc(sf + base_frame, fps, drop_frame),
+                              "end": fmt_tc(ef + base_frame, fps, drop_frame),
                               "text": wt})
                 prev_end = ef
         if not words:
@@ -470,7 +638,7 @@ def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN"
     return {"language": language, "segments": segs}
 
 
-def validate(doc, fps):
+def validate(doc, fps, drop_frame=None):
     """按官方「Setting a Transcription」(21.2.2) 契约自检。返回问题列表。
 
     契约要点：
@@ -490,7 +658,7 @@ def validate(doc, fps):
         """(是否有值, 帧号)。缺失/空串 = 省略；非法字符串返回 (True, None)。"""
         if val is None or (isinstance(val, str) and not val.strip()):
             return False, None
-        return True, tc_to_frame(val, fps)
+        return True, tc_to_frame(val, fps, drop_frame=drop_frame)
 
     prev_word_end = -1
     prev_seg_end = -1
@@ -632,7 +800,8 @@ def measure_struct(doc, back, fps):
 
 
 # ── 写入 Resolve ────────────────────────────────────────────────────
-def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=print):
+def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=print,
+               drop_frame=None):
     """把已经组好的转录 doc 写进 Resolve（只写【素材媒体项】）。
 
     backup_key 用于给旧转录备份命名；media 为 None 时取时间线第一个片段的素材。
@@ -644,7 +813,7 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
     out = {"ok": False, "segments": 0, "words": 0, "media": "",
            "skipped": skipped, "backup": "", "err": ""}
 
-    issues = validate(doc, fps)
+    issues = validate(doc, fps, drop_frame=drop_frame)
     if issues:
         out["err"] = "转录结构不合规：" + "；".join(issues[:3])
         return out
@@ -653,9 +822,9 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
     out["words"] = sum(len(s["words"]) for s in segs)
 
     if media is None:
-        clips = timeline_clips(tl)
+        clips = all_timeline_clips(tl)
         if not clips:
-            out["note"] = "时间线上没有视频片段，未写转录"
+            out["note"] = "时间线上没有可用的音频/视频片段，未写转录"
             return out
         try:
             media = clips[0]["item"].GetMediaPoolItem()
@@ -706,7 +875,8 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
         has_timing = any(("start" in w or "end" in w)
                          for sg in (doc.get("segments") or [])
                          for w in (sg.get("words") or []))
-        fb_issues = validate(without_word_times(doc), fps) if has_timing else ["no timing"]
+        fb_issues = validate(without_word_times(doc), fps,
+                             drop_frame=drop_frame) if has_timing else ["no timing"]
         if has_timing and not fb_issues:
             log("[transcription] 严格写入失败（%s），改用省略词时间的降级写法重试"
                 % (err or "SetTranscription 返回 False"))
@@ -728,7 +898,7 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
     return out
 
 
-def inject(mp, tl, srt_path, log=print):
+def inject(mp, tl, srt_path, log=print, drop_frame=None):
     """把一份【时间线时间】的 SRT 映射成源时间后写进 Resolve 转录库。"""
     try:
         fps = float(tl.GetSetting("timelineFrameRate") or 30) or 30.0
@@ -739,9 +909,9 @@ def inject(mp, tl, srt_path, log=print):
     if not cues:
         return {"ok": False, "err": "SRT 里没有可用条目", "segments": 0,
                 "words": 0, "skipped": 0, "media": "", "backup": ""}
-    clips = timeline_clips(tl)
+    clips = all_timeline_clips(tl)
     if not clips:
-        return {"ok": False, "note": "时间线上没有视频片段，未写转录",
+        return {"ok": False, "note": "时间线上没有可转写的音频/视频片段，未写转录",
                 "err": "", "segments": 0, "words": 0, "skipped": 0,
                 "media": "", "backup": ""}
 
@@ -759,6 +929,8 @@ def inject(mp, tl, srt_path, log=print):
         media = None
     # ★ 时间线→源时间映射出来的帧是【文件 0 帧】基准；写转录要换到素材
     #   Start TC 基准（非零 Start TC 的素材不加偏移会写到 00:00 附近）。
-    doc = build_doc(mapped, fps, base_frame=media_start_frame(media, fps))
+    df = drop_frame_of(tl) if drop_frame is None else bool(drop_frame)
+    doc = build_doc(mapped, fps, base_frame=media_start_frame(media, fps, df),
+                    drop_frame=df)
     return inject_doc(mp, tl, doc, fps, backup_key=srt_path, media=media,
-                      skipped=skipped, log=log)
+                      skipped=skipped, log=log, drop_frame=df)

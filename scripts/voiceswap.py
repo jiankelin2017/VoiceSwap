@@ -37,6 +37,52 @@ _STRIP = set(
 )
 
 
+_ASR_LANG_MAP = {
+    "zh": "Chinese", "zh-cn": "Chinese", "zh-hans": "Chinese", "zh-sg": "Chinese",
+    "chinese": "Chinese", "中文": "Chinese", "普通话": "Chinese", "国语": "Chinese",
+    "zh-hk": "Cantonese", "zh-hant": "Chinese", "zh-tw": "Chinese",
+    "yue": "Cantonese", "cantonese": "Cantonese", "粤语": "Cantonese",
+    "en": "English", "en-us": "English", "en-gb": "English", "english": "English",
+    "英文": "English", "英语": "English",
+    "ja": "Japanese", "ja-jp": "Japanese", "japanese": "Japanese", "日语": "Japanese",
+    "ko": "Korean", "ko-kr": "Korean", "korean": "Korean", "韩语": "Korean",
+    "fr": "French", "french": "French", "de": "German", "german": "German",
+    "es": "Spanish", "spanish": "Spanish", "ru": "Russian", "russian": "Russian",
+    "pt": "Portuguese", "portuguese": "Portuguese", "it": "Italian",
+    "italian": "Italian", "ar": "Arabic", "arabic": "Arabic",
+    "tr": "Turkish", "turkish": "Turkish", "vi": "Vietnamese",
+    "vietnamese": "Vietnamese", "th": "Thai", "thai": "Thai",
+    "id": "Indonesian", "indonesian": "Indonesian", "nl": "Dutch",
+    "dutch": "Dutch", "pl": "Polish", "polish": "Polish",
+}
+
+
+def project_asr_lang(proj):
+    """按工程「转录语言」设置决定 ASR 语言，别硬编码 Chinese。
+
+    Resolve 的 transcriptionLanguage 可能是 'auto' / 'en' / 'zh-CN'；
+    认不出的值或读取失败退回 Chinese（保持旧行为）。
+    """
+    raw = ""
+    try:
+        raw = str(proj.GetSetting("transcriptionLanguage") or "").strip()
+    except Exception:
+        raw = ""
+    if not raw and proj is not None and hasattr(proj, "GetSettings"):
+        try:
+            d = proj.GetSettings() or {}
+            if isinstance(d, dict):
+                raw = str(d.get("transcriptionLanguage") or "").strip()
+        except Exception:
+            raw = ""
+    if not raw:
+        return "Chinese"
+    low = raw.lower()
+    if low in ("auto", "自动", "自动识别", "自动检测"):
+        return "Auto"
+    return _ASR_LANG_MAP.get(low, "Chinese")
+
+
 def log(msg):
     print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
 
@@ -45,14 +91,14 @@ def strip_punct(t):
     return "".join(ch for ch in (t or "") if ch not in _STRIP).strip()
 
 
-def run_asr(path, model=None, out_dir=None, chars=12):
+def run_asr(path, model=None, out_dir=None, chars=12, lang="Chinese"):
     t0 = time.time()
-    log("识别：%s" % path)
+    log("识别：%s（语言 %s）" % (path, lang))
     eng = asr_engine.Engine(log=log, asr_model=model or None)
     eng.load()
     log("模型就绪（%.1f 秒）" % (time.time() - t0))
     # ★ 保留标点：转录要用它；SRT 下面单独去掉
-    blocks, stats = eng.run(path, lang="Chinese", max_chars=chars,
+    blocks, stats = eng.run(path, lang=lang, max_chars=chars,
                             strip_all_punct=False, trim_punct=False,
                             min_dur=0.04, split_pause=False)
     dur = time.time() - t0
@@ -78,22 +124,32 @@ def run_asr(path, model=None, out_dir=None, chars=12):
     return srt, blocks, stats
 
 
-def inject_blocks(tl, mp, blocks, fps, backup_key, media=None, strip=False):
+def inject_blocks(tl, mp, blocks, fps, backup_key, media=None, strip=False,
+                  lang="Chinese", drop_frame=False):
     """把识别块（源时间）直接写成转录，避开 SRT 的"去标点"损失。"""
-    cues = [(int(round(s * fps)), int(round(e * fps)),
+    cues = [(TR._TC.seconds_to_frame(s, fps), TR._TC.seconds_to_frame(e, fps),
              (strip_punct(t) if strip else t)) for s, e, t in blocks]
     if media is None:
         try:
-            clips = TR.timeline_clips(tl)
+            clips = TR.all_timeline_clips(tl)
             if clips:
                 media = clips[0]["item"].GetMediaPoolItem()
         except Exception:
             media = None
+    df = bool(drop_frame)
+    if media is not None:
+        try:
+            if TR._TC.is_df_tc(str(media.GetClipProperty("Start TC") or "")):
+                df = True
+        except Exception:
+            pass
     # ★ 素材 Start TC 非零：识别块是文件 0 帧基准，写转录要按 Start TC 平移
-    base_frame = TR.media_start_frame(media, fps) if media is not None else 0
-    doc = TR.build_doc(cues, fps, base_frame=base_frame)
+    base_frame = (TR.media_start_frame(media, fps, df)
+                  if media is not None else 0)
+    doc = TR.build_doc(cues, fps, base_frame=base_frame, drop_frame=df,
+                       language=TR.doc_language(lang))
     return TR.inject_doc(mp, tl, doc, fps, backup_key=backup_key, media=media,
-                         log=log)
+                         log=log, drop_frame=df)
 
 
 def main():
@@ -131,13 +187,17 @@ def main():
         log("  · 时间线上的片段必须来自同一个素材（剪过没关系）")
         return 3
 
-    srt, blocks, _stats = run_asr(path, args.model, args.out, args.chars)
+    asr_lang = project_asr_lang(proj)
+    df = bool(TR.drop_frame_of(tl) or TR.drop_frame_of(proj))
+    srt, blocks, _stats = run_asr(path, args.model, args.out, args.chars,
+                                  lang=asr_lang)
     if args.no_inject:
         log("--no-inject：跳过写转录")
         return 0
 
     res = inject_blocks(tl, mp, blocks, fps, backup_key=srt,
-                        media=media_item, strip=args.strip_punct)
+                        media=media_item, strip=args.strip_punct,
+                        lang=asr_lang, drop_frame=df)
     if res.get("ok"):
         log("转录已替换：%d 段 / %d 词（素材=%s）%s"
             % (res["segments"], res["words"], res["media"],

@@ -503,9 +503,6 @@ def extract_audio(path, sr=16000):
     if ext in VIDEO_EXT or ext not in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"}:
         try:
             exe = _find_ffmpeg()
-            # ★ 每次调用都用唯一文件名：同一进程内重试/并发时不会互相覆盖
-            _t0 = _tmp_wav_path()
-            tmp = _t0.with_name("%s_%s%s" % (_t0.stem, uuid.uuid4().hex[:8], _t0.suffix))
 
             def _run_ffmpeg(hidden):
                 # ★ 守护进程跑在 pythonw 里（没有控制台），ffmpeg 是控制台程序：
@@ -516,29 +513,35 @@ def extract_audio(path, sr=16000):
                     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                     si.wShowWindow = 0          # SW_HIDE
                     flags = 0x08000000          # CREATE_NO_WINDOW
+                # ★ 直接管道输出 s16le（与旧临时 WAV 的 pcm_s16le 数值一致），
+                #   不再落盘临时 WAV 再读回，省一次磁盘写+读和临时文件清理。
                 return subprocess.run(
-                    [exe, "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), str(tmp)],
+                    [exe, "-v", "error", "-nostdin", "-i", str(path), "-vn",
+                     "-ac", "1", "-ar", str(sr),
+                     "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"],
                     capture_output=True, check=True, timeout=1800,
                     startupinfo=si, creationflags=flags
                 )
 
             # ★ timeout：损坏/卡死的文件会让 ffmpeg 永久挂住，守护进程跟着卡死
-            # ★ try/finally 覆盖到 subprocess：失败/超时也要删掉临时 wav
             try:
                 try:
-                    _run_ffmpeg(True)
+                    proc = _run_ffmpeg(True)
                 except subprocess.CalledProcessError:
                     # ★ 某些环境（无控制台的 pythonw + CREATE_NO_WINDOW）下 ffmpeg
                     #   会立即退出且 stderr 为空。去掉隐藏参数重试一次，成功就继续；
                     #   仍失败才把真实返回码与 stderr 带到上层。
-                    _run_ffmpeg(False)
-                data, _ = sf.read(str(tmp), dtype="float32")
+                    proc = _run_ffmpeg(False)
+                import numpy as np
+                raw = proc.stdout or b""
+                if len(raw) & 1:
+                    raw = raw[:len(raw) - 1]
+                data = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+                if len(data):
+                    data /= 32768.0
                 return data, sr
             finally:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+                pass
         except subprocess.TimeoutExpired:
             raise RuntimeError("ffmpeg 提取音频超时（>30 分钟）：%s" % path)
         except subprocess.CalledProcessError as e:
