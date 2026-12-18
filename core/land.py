@@ -114,8 +114,11 @@ def land(mp, tl, srt_path, first_frame=0, log=print, expect=0):
             except Exception:
                 pass
 
-        # 播放头钉在时间线起点：Resolve 按 SRT 内部时间码铺开，
-        # 但它【只认播放头】、不认 recordFrame —— 播放头不在起点就会整体后移
+        # 播放头钉在时间线起点：Resolve 按 SRT 内部时间码铺开。
+        # ★ 21.2.2 实测：recordFrame 对导入的 SRT 字幕项无效（传 86400 /
+        #   86400+120 / 不传，落点完全相同）；播放头在 21.2.2 也不再影响
+        #   落点，但仍移回起点以兼容旧版。因此 land 的 Append + 首条检查 +
+        #   MoveItems 校正不能简化成 recordFrame。
         import time as _t
         try:
             start_tc = tl.GetStartTimecode()

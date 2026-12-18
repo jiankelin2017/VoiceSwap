@@ -178,6 +178,28 @@ def tc_to_frame(tc, fps):
     return ((h * 60 + m) * 60 + s) * max(1, int(round(fps))) + f
 
 
+def media_start_frame(media, fps):
+    """素材源时间码基准：Start TC 对应的帧号（0 = 从 00:00:00:00 起算）。
+
+    ★ 21.2.2 官方文档「Setting a Transcription」与 SKILLS 都写明：转录的
+      段/词时间码是【素材源时间码】，从素材片段的 Start TC 起算；而我们的
+      ASR 时间（提取音频后从 0 起算）和 TimelineItem.GetSourceStartFrame()
+      都是【文件 0 帧】基准（真机实测：Start TC=01:00:00:00 的素材放进
+      01:00:00:00 的时间线，GetSourceStartFrame() 仍然是 0）。
+      写回转录前要加上这个基准；从转录生成给人看的 SRT 时再减回去。
+    """
+    if media is None:
+        return 0
+    try:
+        tc = str(media.GetClipProperty("Start TC") or "").strip()
+    except Exception:
+        tc = ""
+    f = tc_to_frame(tc, fps) if tc else None
+    if f is None or f < 0:
+        return 0
+    return int(f)
+
+
 _JIEBA = {"mod": None, "tried": False, "udict": None}
 _UDICT = {"key": None, "words": []}     # 用户词典缓存：(mtime, size) -> 词列表
 
@@ -386,13 +408,17 @@ RESOLVE_SEG_GAP_SEC = 1.0
 
 
 def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN",
-              tokenize=True, strip_punct=False):
+              tokenize=True, strip_punct=False, base_frame=0):
     """[(起始帧, 结束帧, 文本)] → SetTranscription 要的 dict。
 
     ★ 换段只按「停顿 ≥ gap（默认 1 秒）」一条规则。
       max_chars / 句末标点切出来的边界是首尾相接的（间隙 0），Resolve 一定
       合并回去，写了等于没写。段内的字怎么分行交给 SRT（按字数打包）。
       max_chars 保留在签名里只为兼容老调用，不再参与换段。
+
+    ★ base_frame：写进时间码时加的源时间基准（素材 Start TC 的帧号）。
+      cues 本身仍是文件 0 帧基准；Start TC 为 00:00:00:00 时等于 0，行为不变。
+      Resolve 读回/官方转录都是 Start TC 基准，所以非零 Start TC 必须传它。
     """
     groups, cur = [], []
     for sf, ef, text in cues:
@@ -422,14 +448,15 @@ def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN"
                         s2 = prev_end
                     if e2 <= s2:
                         e2 = s2 + 1
-                    words.append({"start": fmt_tc(s2, fps),
-                                  "end": fmt_tc(e2, fps), "text": t2})
+                    words.append({"start": fmt_tc(s2 + base_frame, fps),
+                                  "end": fmt_tc(e2 + base_frame, fps), "text": t2})
                     prev_end = e2
             else:
                 wt = strip_punctuation(text) if strip_punct else text
                 if not wt:
                     continue
-                words.append({"start": fmt_tc(sf, fps), "end": fmt_tc(ef, fps),
+                words.append({"start": fmt_tc(sf + base_frame, fps),
+                              "end": fmt_tc(ef + base_frame, fps),
                               "text": wt})
                 prev_end = ef
         if not words:
@@ -444,12 +471,29 @@ def build_doc(cues, fps, gap=RESOLVE_SEG_GAP_SEC, max_chars=28, language="zh-CN"
 
 
 def validate(doc, fps):
-    """官方硬要求自检：段非空、词非空、升序、不重叠。返回问题列表。"""
+    """按官方「Setting a Transcription」(21.2.2) 契约自检。返回问题列表。
+
+    契约要点：
+      · segments 非空；每段 words 非空；每个 word 必须有非空 text；
+      · word 的 start/end 可省略（Resolve 会在前后已知时间之间插值；整段
+        都没时间就在段起止内均分）——省略时不做时长检查，但不能乱序；
+      · 每段必须有 start/end，除非首词有 start 且末词有 end；
+      · 段与段、段内词都必须升序且不重叠；
+      · language / speaker 可省略；静音词 "(...)" 允许。
+    """
     issues = []
     segs = (doc or {}).get("segments") or []
     if not segs:
         return ["segments 为空"]
-    prev = -1
+
+    def _opt_frame(val):
+        """(是否有值, 帧号)。缺失/空串 = 省略；非法字符串返回 (True, None)。"""
+        if val is None or (isinstance(val, str) and not val.strip()):
+            return False, None
+        return True, tc_to_frame(val, fps)
+
+    prev_word_end = -1
+    prev_seg_end = -1
     for i, sg in enumerate(segs):
         if not str(sg.get("text") or "").strip():
             issues.append("第 %d 段 text 为空" % (i + 1))
@@ -460,17 +504,80 @@ def validate(doc, fps):
         for w in ws:
             if not str(w.get("text") or "").strip():
                 issues.append("第 %d 段有空 word" % (i + 1))
-            f0 = tc_to_frame(w.get("start"), fps)
-            f1 = tc_to_frame(w.get("end"), fps)
-            if f0 is None or f1 is None:
+        has_s, sf = _opt_frame(sg.get("start"))
+        has_e, ef = _opt_frame(sg.get("end"))
+        if (has_s and sf is None) or (has_e and ef is None):
+            issues.append("第 %d 段起止时间码非法" % (i + 1))
+        if not has_s:
+            w_has, wf = _opt_frame(ws[0].get("start"))
+            if not (w_has and wf is not None):
+                issues.append("第 %d 段缺少 start（首词也没有 start）" % (i + 1))
+            else:
+                sf = wf
+        if not has_e:
+            w_has, wf = _opt_frame(ws[-1].get("end"))
+            if not (w_has and wf is not None):
+                issues.append("第 %d 段缺少 end（末词也没有 end）" % (i + 1))
+            else:
+                ef = wf
+        if sf is not None and ef is not None:
+            if ef < sf:
+                issues.append("第 %d 段时长非法（end 早于 start）" % (i + 1))
+            if sf < prev_seg_end:
+                issues.append("第 %d 段与前一段重叠/倒退" % (i + 1))
+            prev_seg_end = max(prev_seg_end, ef)
+        elif sf is not None:
+            if sf < prev_seg_end:
+                issues.append("第 %d 段与前一段重叠/倒退" % (i + 1))
+            prev_seg_end = max(prev_seg_end, sf)
+        # ★ 官方自己会产出 start==end 的零时长段（段内词也全是零时长），
+        #   Resolve 接受这种形状；chain_align 对这类段原样保留，校验时不能
+        #   把「官方原样保留的零时长词」当成我们的非法输出拒掉。
+        zero_span = (sf is not None and ef is not None and ef <= sf)
+        for w in ws:
+            w_has_s, f0 = _opt_frame(w.get("start"))
+            w_has_e, f1 = _opt_frame(w.get("end"))
+            if (w_has_s and f0 is None) or (w_has_e and f1 is None):
                 issues.append("第 %d 段时间码非法" % (i + 1))
                 continue
-            if f1 <= f0:
-                issues.append("第 %d 段 word 时长非正" % (i + 1))
-            if f0 < prev:
-                issues.append("第 %d 段 word 与前一个重叠/倒退" % (i + 1))
-            prev = max(prev, f1)
+            if f0 is not None and f1 is not None:
+                if f1 <= f0 and not (zero_span and f0 == f1):
+                    issues.append("第 %d 段 word 时长非正" % (i + 1))
+                if f0 < prev_word_end:
+                    issues.append("第 %d 段 word 与前一个重叠/倒退" % (i + 1))
+                prev_word_end = max(prev_word_end, f1)
+            elif f0 is not None:
+                if f0 < prev_word_end:
+                    issues.append("第 %d 段 word 与前一个重叠/倒退" % (i + 1))
+                prev_word_end = max(prev_word_end, f0)
+            elif f1 is not None:
+                if f1 < prev_word_end:
+                    issues.append("第 %d 段 word 与前一个重叠/倒退" % (i + 1))
+                prev_word_end = max(prev_word_end, f1)
     return issues
+
+
+def without_word_times(doc):
+    """生成「省略词时间」的降级 doc（21.2.2 契约允许）。
+
+    Word 的 start/end 是可选的：Resolve 会把缺时间的词按前后已知时间插值，
+    整段都没有时间就在段起止内均分。段起止/文本/说话人原样保留，所以文字
+    仍然落在同一个官方段里，不会跑段。
+    """
+    out = {}
+    if isinstance(doc, dict) and "language" in doc:
+        out["language"] = doc.get("language")
+    segs = []
+    for sg in ((doc or {}).get("segments") or []):
+        ns = {}
+        for k in ("start", "end", "text", "speaker"):
+            if k in sg:
+                ns[k] = sg.get(k)
+        ns["words"] = [{"text": (w or {}).get("text") or ""}
+                       for w in (sg.get("words") or [])]
+        segs.append(ns)
+    out["segments"] = segs
+    return out
 
 
 # ── 结构衰减度量（#6）────────────────────────────────────────────────
@@ -525,34 +632,16 @@ def measure_struct(doc, back, fps):
 
 
 # ── 写入 Resolve ────────────────────────────────────────────────────
-def _readback_segments(item):
-    """读回一个媒体项的转录段数；读不到返回 0，调用出错返回 -1。
-
-    ★ 时间线媒体项的转录可能只在其中一种读法里可见（实测：新建时间线是嵌套读
-      GetTranscription(True) 能读到、普通读恒为 None；旧时间线正好相反），所以
-      先试嵌套读再退回普通读。素材媒体项两种读法都能读到。
-      只看 SetTranscription 的返回值会把"写成功"和"没写进去"混为一谈。
-    """
-    for args in ((True,), ()):
-        try:
-            tr = item.GetTranscription(*args)
-        except TypeError:
-            continue
-        except Exception:
-            return -1
-        if isinstance(tr, dict):
-            return len(tr.get("segments") or [])
-        return 0
-    return -1
-
-
 def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=print):
-    """把已经组好的转录 doc 写进 Resolve（素材项 + 时间线媒体项）。
+    """把已经组好的转录 doc 写进 Resolve（只写【素材媒体项】）。
 
     backup_key 用于给旧转录备份命名；media 为 None 时取时间线第一个片段的素材。
+    ★ 21.2.2 文档：时间线的转录由时间线上各片段的转录生成，不能直接设；
+      "面板读的是素材媒体项"也已被实机验证。以前还会尝试写
+      tl.GetMediaPoolItem().SetTranscription()，实测永远不生效（日志里的
+      "时间线媒体项=未写"），只会多一次无效调用，已删掉。
     """
     out = {"ok": False, "segments": 0, "words": 0, "media": "",
-           "timeline_item": False, "timeline_item_readback": 0,
            "skipped": skipped, "backup": "", "err": ""}
 
     issues = validate(doc, fps)
@@ -603,38 +692,39 @@ def inject_doc(mp, tl, doc, fps, backup_key=None, media=None, skipped=0, log=pri
         out["err"] = "该版本没有 SetTranscription（需 Studio + 21.1.2 以上）"
         return out
 
-    try:
-        out["ok"] = bool(media.SetTranscription(doc))
-    except Exception as e:
-        out["err"] = "SetTranscription 失败：%s: %s" % (type(e).__name__, e)
-        return out
-    if not out["ok"]:
-        out["err"] = "SetTranscription 返回 False（非 Studio / 结构被拒 / 媒体被占用）"
-        return out
+    def _set(d):
+        try:
+            return bool(media.SetTranscription(d)), ""
+        except Exception as e:
+            return False, "SetTranscription 失败：%s: %s" % (type(e).__name__, e)
 
-    # 时间线媒体项上也写一份。实测面板读的是【素材媒体项】：素材项被官方转录覆盖后
-    # 面板立刻显示官方文本，而时间线媒体项里仍是我们的。所以这份只是让时间线级
-    # 接口（GetTranscription(True)）也能看到我们的文本。
-    # 媒体池"监视文件夹"里的素材可能不在任何时间线上，这时 tl 为 None。
-    # ★ 写完读回校验一遍（先嵌套读再普通读），只看返回值会漏掉"写不进去"。
-    try:
-        tli = tl.GetMediaPoolItem() if tl is not None else None
-        if tli is not None and hasattr(tli, "SetTranscription"):
-            out["timeline_item"] = bool(tli.SetTranscription(doc))
-            if out["timeline_item"]:
-                n = _readback_segments(tli)
-                out["timeline_item_readback"] = n
-                if n <= 0:
-                    log("[transcription] 时间线媒体项写入后读回为空（不影响面板：面板读的是素材媒体项）")
-    except Exception as e:
-        log("[transcription] 写时间线媒体项失败（不影响素材级）：%s" % e)
+    ok, err = _set(doc)
+    if not ok:
+        # ★ 21.2.2 契约：word 的 start/end 可以省略（Resolve 在段内插值/均分）。
+        #   严格形状被拒（或抛异常）时，用「省略词时间」的降级写法再试一次：
+        #   段边界、文字、说话人都没变，只是词级时间交给 Resolve 均分。
+        has_timing = any(("start" in w or "end" in w)
+                         for sg in (doc.get("segments") or [])
+                         for w in (sg.get("words") or []))
+        fb_issues = validate(without_word_times(doc), fps) if has_timing else ["no timing"]
+        if has_timing and not fb_issues:
+            log("[transcription] 严格写入失败（%s），改用省略词时间的降级写法重试"
+                % (err or "SetTranscription 返回 False"))
+            ok2, err2 = _set(without_word_times(doc))
+            if ok2:
+                out["fallback"] = "omit_word_times"
+            else:
+                out["err"] = (err2 or err or "SetTranscription 返回 False") \
+                    + "（省略词时间的降级写法也被拒）"
+                return out
+        else:
+            out["err"] = err or "SetTranscription 返回 False（非 Studio / 结构被拒 / 媒体被占用）"
+            return out
+    out["ok"] = True
 
-    tli_state = "未写"
-    if out.get("timeline_item"):
-        n = out.get("timeline_item_readback", -1)
-        tli_state = ("已写，读回 %d 段" % n) if n > 0 else "已写但读回为空"
-    log("[transcription] 写入完成：%d 段 / %d 词；素材=%s；时间线媒体项=%s"
-        % (out["segments"], out["words"], out["media"], tli_state))
+    log("[transcription] 写入完成：%d 段 / %d 词；素材=%s%s"
+        % (out["segments"], out["words"], out["media"],
+           "（降级：省略词时间）" if out.get("fallback") else ""))
     return out
 
 
@@ -648,26 +738,27 @@ def inject(mp, tl, srt_path, log=print):
     cues = parse_srt(srt_path, fps)
     if not cues:
         return {"ok": False, "err": "SRT 里没有可用条目", "segments": 0,
-                "words": 0, "skipped": 0, "media": "", "timeline_item": False,
-                "backup": ""}
+                "words": 0, "skipped": 0, "media": "", "backup": ""}
     clips = timeline_clips(tl)
     if not clips:
         return {"ok": False, "note": "时间线上没有视频片段，未写转录",
                 "err": "", "segments": 0, "words": 0, "skipped": 0,
-                "media": "", "timeline_item": False, "backup": ""}
+                "media": "", "backup": ""}
 
     mapped, skipped = map_to_source(cues, clips)
     if not mapped:
         return {"ok": False, "err": "字幕全部落在空隙里（没有可映射的片段）",
                 "segments": 0, "words": 0, "skipped": skipped, "media": "",
-                "timeline_item": False, "backup": ""}
+                "backup": ""}
 
-    doc = build_doc(mapped, fps)
     c0 = clip_at(clips, cues[0][0]) or clips[0]
     media = None
     try:
         media = c0["item"].GetMediaPoolItem()
     except Exception:
         media = None
+    # ★ 时间线→源时间映射出来的帧是【文件 0 帧】基准；写转录要换到素材
+    #   Start TC 基准（非零 Start TC 的素材不加偏移会写到 00:00 附近）。
+    doc = build_doc(mapped, fps, base_frame=media_start_frame(media, fps))
     return inject_doc(mp, tl, doc, fps, backup_key=srt_path, media=media,
                       skipped=skipped, log=log)

@@ -151,8 +151,12 @@ def main():
         res = TR.inject(None, tl3, tmp, log=lambda *_: None)
         if not res.get("ok"):
             fails.append("inject：%r" % (res.get("err"),))
-        if not media.doc or not tli.doc:
-            fails.append("注入没有写到两个媒体项")
+        if not media.doc:
+            fails.append("注入没有写到素材媒体项")
+        # ★ 21.2.2：时间线转录由时间线片段的转录生成，不能直接设；
+        #   时间线媒体项上的 SetTranscription 不再调用。
+        if tli.doc:
+            fails.append("不该再写时间线媒体项")
         if not res.get("backup") or not os.path.exists(res["backup"]):
             fails.append("旧转录没备份")
         else:
@@ -188,6 +192,60 @@ def main():
         r2 = TR.inject(None, MediaTL([It2(0, 3000, 0)]), tmp, log=lambda *_: None)
         if r2.get("ok") or "SetTranscription" not in (r2.get("err") or ""):
             fails.append("缺接口未报错：%r" % (r2,))
+
+        # ★ 21.2.2 契约：省略词时间/段起止时词带时间 → 合法；重叠/缺时间非法
+        d_omit = {"language": "zh-CN", "segments": [
+            {"start": "00:00:01:00", "end": "00:00:02:00", "text": "甲乙",
+             "words": [{"text": "甲"}, {"text": "乙"}]}]}
+        if TR.validate(d_omit, fps):
+            fails.append("省略词时间应通过 validate：%r" % (TR.validate(d_omit, fps),))
+        d_seg_omit = {"segments": [{"text": "甲乙", "words": [
+            {"start": "00:00:01:00", "end": "00:00:01:15", "text": "甲"},
+            {"start": "00:00:01:15", "end": "00:00:02:00", "text": "乙"}]}]}
+        if TR.validate(d_seg_omit, fps):
+            fails.append("段起止可由首末词提供：%r" % (TR.validate(d_seg_omit, fps),))
+        d_bad = {"segments": [{"text": "甲", "words": [{"text": "甲"}]}]}
+        if not TR.validate(d_bad, fps):
+            fails.append("段和词都没时间码应被拒")
+        d_over = {"segments": [
+            {"start": "00:00:01:00", "end": "00:00:03:00", "text": "甲",
+             "words": [{"start": "00:00:01:00", "end": "00:00:03:00", "text": "甲"}]},
+            {"start": "00:00:02:00", "end": "00:00:04:00", "text": "乙",
+             "words": [{"start": "00:00:02:00", "end": "00:00:04:00", "text": "乙"}]}]}
+        if not any("重叠" in x for x in TR.validate(d_over, fps)):
+            fails.append("段重叠应被拒：%r" % (TR.validate(d_over, fps),))
+        d_badtc = {"segments": [{"start": "bad", "end": "00:00:02:00",
+                                 "text": "甲", "words": [{"text": "甲"}]}]}
+        if not any("非法" in x for x in TR.validate(d_badtc, fps)):
+            fails.append("非法时间码应被拒：%r" % (TR.validate(d_badtc, fps),))
+
+        # ★ 降级写入：严格形状被拒 → 省略词时间再试一次（21.2.2 允许）
+        class PickyMedia(Media):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+            def SetTranscription(self, doc):
+                self.calls.append(doc)
+                ws = [w for s in doc["segments"] for w in s["words"]]
+                if any(("start" in w or "end" in w) for w in ws):
+                    return False
+                self.doc = doc
+                return True
+        pm = PickyMedia()
+        class It4(Item):
+            def GetMediaPoolItem(self):
+                return pm
+        r4 = TR.inject(None, MediaTL([It4(0, 3000, 0)]), tmp, log=lambda *_: None)
+        if not r4.get("ok") or r4.get("fallback") != "omit_word_times":
+            fails.append("省略词时间降级写入未生效：%r" % (r4,))
+        if len(pm.calls) != 2:
+            fails.append("降级写入应重试一次（实际调用 %d 次）" % len(pm.calls))
+        elif not all(("start" not in w and "end" not in w)
+                     for s in pm.doc["segments"] for w in s["words"]):
+            fails.append("降级 doc 仍带词时间")
+        elif "".join(w["text"] for s in pm.doc["segments"] for w in s["words"]) != \
+                "".join(w["text"] for s in pm.calls[0]["segments"] for w in s["words"]):
+            fails.append("降级 doc 改动文字了")
 
         # resolve_io.media_file 的三条前提
         # 用测试自己写的临时文件当素材路径：media_file 只看文件在不在，

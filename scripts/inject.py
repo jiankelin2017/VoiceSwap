@@ -51,7 +51,16 @@ def main():
         cues = transcription.parse_srt(args.srt, fps)
         clips = transcription.timeline_clips(tl)
         mapped, skipped = transcription.map_to_source(cues, clips)
-        doc = transcription.build_doc(mapped, fps)
+        media = None
+        if clips:
+            try:
+                c0 = (transcription.clip_at(clips, cues[0][0]) if cues
+                      else clips[0]) or clips[0]
+                media = c0["item"].GetMediaPoolItem()
+            except Exception:
+                media = None
+        base_frame = transcription.media_start_frame(media, fps)
+        doc = transcription.build_doc(mapped, fps, base_frame=base_frame)
         issues = transcription.validate(doc, fps)
         log("dry-run：%d 条 cue → %d 段 / %d 词，剔除 %d 条"
             % (len(cues), len(doc["segments"]),

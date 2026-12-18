@@ -938,6 +938,12 @@ def _quantize_words(words, fps, seg_start=None, seg_end=None):
       几个字塞进 1 帧的槽时，两端四舍五入会落到同一帧，SetTranscription
       直接判「word 时长非正」整份拒绝写入（实测 22.mp4 段 8 就是这么挂的）。
       这里改成帧号运算，逐词保证 end >= start + 1，并夹在段边界内。
+
+    ★ 段内帧数不够「每词至少 1 帧」时，必须先把相邻词合并到放得下为止。
+      否则左→右撑开、右→左压回会在段首把多个词压到同一帧 —— 这正是
+      「word 与前一个重叠/倒退」整份被拒的来源：实测 60fps 素材第 7 段
+      只有 7 帧却塞进 11 个词，写入直接失败。合并只改变这些词的切分粒度，
+      拼接后的文字一字不变。
     """
     if not words:
         return words
@@ -950,8 +956,24 @@ def _quantize_words(words, fps, seg_start=None, seg_end=None):
     frames = [[fr(w["start"]), fr(w["end"])] for w in words]
     lo = fr(seg_start) if seg_start else frames[0][0]
     hi = fr(seg_end) if seg_end else frames[-1][1]
-    if hi <= lo:
-        hi = lo + len(words)
+
+    avail = hi - lo
+    if avail <= 0:                      # 段时长非正：给 1 帧窗口，至少保证正时长
+        avail = 1
+        hi = lo + 1
+    if len(words) > avail:
+        n = len(words)
+        base, rem = divmod(n, avail)
+        merged_w, merged_f, idx = [], [], 0
+        for g in range(avail):
+            size = base + (1 if g < rem else 0)
+            grp = words[idx:idx + size]
+            d = dict(grp[0])
+            d["text"] = "".join(str(w.get("text") or "") for w in grp)
+            merged_w.append(d)
+            merged_f.append([frames[idx][0], frames[idx + size - 1][1]])
+            idx += size
+        words, frames = merged_w, merged_f
 
     # 左→右：每词至少 1 帧，起点不倒退
     prev = lo
@@ -1410,10 +1432,16 @@ def align(official_segs, our_segs, fps, strip=True):
              for k in range(len(voiced) - 1)]
     # ★ 1c：把我们自己的段边界也交给切点，让它在官方文字锚点失效时
     #   优先吸附到我们识别的自然停顿上。
+    # ★ 逐字时间是真实的时候，官方边界附近本来就该按时间切；此时还给
+    #   "我们的段边界" 2 秒强加成，会把切点从官方边界拉走到 2 秒外的
+    #   另一个块边界（实测 7 帧短段被塞进 20 字）。真实时间覆盖过半时
+    #   只留 0.25 秒的轻量偏好；没有真实逐字时间（段内均分）才保留 2 秒。
     our_bounds = [float(x[1]) for x in our_segs[:-1]] if len(our_segs) > 1 else []
+    timed_cover = float(timed_chars) / max(1, len(stream))
+    our_bonus = 2.0 if timed_cover < 0.5 else 0.25
     cut_diag = {}
     cuts = _cut_points(stream, bounds, heads, tails, diag=cut_diag,
-                       our_bounds=our_bounds)
+                       our_bounds=our_bounds, our_bonus=our_bonus)
     spans, prev = [], 0
     for p in cuts:
         spans.append((prev, p))
@@ -1431,6 +1459,16 @@ def align(official_segs, our_segs, fps, strip=True):
             continue
         s0, s1 = spans[vi] if vi < len(spans) else (len(stream), len(stream))
         vi += 1
+        # ★ 官方可能产出 start==end 的零时长有声段（实测 60fps 素材第 159 段
+        #   00:48:58:11~00:48:58:11，单词也全是零时长）。这种段没有帧可用，
+        #   任何正时长词都放不进去，硬改写会把后面的段一起顶到重叠。
+        #   原样保留官方这一段（官方转录本身已被 Resolve 接受），其余段照常换字。
+        if tc2s(s["end"], fps) <= tc2s(s["start"], fps):
+            new_segs.append(dict(s))
+            kept += 1
+            report.append("段%-2d %-9s %s  [官方段时长为 0，原样保留]"
+                          % (i, s.get("speaker") or "-", s["start"]))
+            continue
         # ★ 正文从【带标点的原文】取，不是从去标点的字符流取 —— 标点是
         #   Resolve 断行的依据，丢了就会每 8 字硬切（见 DROP_PUNCT 注释）。
         # ★ 1.3.6.4：同时取出与正文等长的逐字时间，交给 remap_words 当锚点。

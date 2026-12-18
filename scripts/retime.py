@@ -99,12 +99,14 @@ def main():
     if args.inject and args.dry_run:
         log("dry-run：不重建 Resolve 转录")
     elif args.inject:
-        doc = retime.build_doc(src_kept, fps)
         media = None
         try:
             media = clips[0]["item"].GetMediaPoolItem()
         except Exception:
             media = None
+        # ★ src_kept 是源 SRT 的 0 基源帧；写转录按素材 Start TC 平移
+        base_frame = TR.media_start_frame(media, fps) if media is not None else 0
+        doc = retime.build_doc(src_kept, fps, base_frame=base_frame)
         res = TR.inject_doc(mp, tl, doc, fps, backup_key=args.srt,
                             media=media, skipped=stats["dropped"], log=log)
         if res.get("ok"):

@@ -165,16 +165,56 @@ _JOB_TERMINAL = {"", "inactive", "completed", "complete", "cancelled",
                  "canceled", "failed", "error", "done", "idle", "none"}
 
 
-def _native_job(proj, api="GetTranscribeAudioStatus"):
-    """(状态字符串, 是否正在跑)。API 不存在/异常时当"没在跑"。"""
+def _job_snapshot(proj, api="GetTranscribeAudioStatus"):
+    """官方任务快照：(JobStatus, 是否在跑, 原始 dict, 给人看的说明串)。
+
+    21.2.2 的 TranscribeAudioStatus 字段：JobStatus / CompletionPercentage /
+    CurrentClipIndex / TotalClips / EstimatedTimeRemaining / Error。
+    ★ 官方文档提醒：这是 app 级状态，可能滞后、不带素材标识 —— 所以这里
+      只拿它补充提示、避免把"仍在跑"误判成完成；真正完成证据仍是
+      GetTranscription() 非空。API 缺失/异常时返回空值（退回旧行为）。
+    """
     try:
         fn = getattr(proj, api, None)
-        if fn is None:
-            return "", False
-        st = str((fn() or {}).get("JobStatus") or "")
+        raw = (fn() or {}) if fn is not None else {}
     except Exception:
-        return "", False
-    return st, st.strip().lower() not in _JOB_TERMINAL
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    st = str(raw.get("JobStatus") or "")
+    running = st.strip().lower() not in _JOB_TERMINAL
+    bits = []
+    if st:
+        bits.append(st)
+    try:
+        pct = int(raw.get("CompletionPercentage"))
+        if pct > 0:
+            bits.append("%d%%" % pct)
+    except (TypeError, ValueError):
+        pass
+    try:
+        ci = int(raw.get("CurrentClipIndex"))
+        tc = int(raw.get("TotalClips"))
+        if tc > 0 and ci > 0:
+            bits.append("片段 %d/%d" % (ci, tc))
+    except (TypeError, ValueError):
+        pass
+    try:
+        eta = int(raw.get("EstimatedTimeRemaining"))
+        if eta > 0:
+            bits.append("剩余约 %d 秒" % eta)
+    except (TypeError, ValueError):
+        pass
+    err = str(raw.get("Error") or "").strip()
+    if err:
+        bits.append("错误：%s" % err[:80])
+    return st, running, raw, "，".join(bits)
+
+
+def _native_job(proj, api="GetTranscribeAudioStatus"):
+    """(状态字符串, 是否正在跑)。API 不存在/异常时当"没在跑"。"""
+    st, running, _raw, _txt = _job_snapshot(proj, api)
+    return st, running
 
 
 _SD_SEEN = {"key": None}
@@ -209,12 +249,8 @@ def _guard_speaker_detection(proj):
 
 
 def _clip_start_frame(media, fps):
-    try:
-        tc = str(media.GetClipProperty("Start TC") or "").strip()
-    except Exception:
-        tc = ""
-    f = TR.tc_to_frame(tc, fps) if tc else None
-    return f if f is not None else 0
+    """素材 Start TC 的帧号（0 = 从 00:00:00:00 起算）。实现统一在 transcription。"""
+    return TR.media_start_frame(media, fps)
 
 
 def _clip_frames(media):
@@ -682,39 +718,67 @@ def _fail_gate(mpath, cfg):
     return False, ""
 
 
-def _chain_ready(media, mpath, cfg):
+def _chain_ready(media, mpath, cfg, proj=None):
     """官方转录是否已经稳定。返回 (就绪, 说明)。
 
     ★ 不能"有转录就算完成"：官方是流式写入的，中途读到半截（比如只落了
       前三段）就拿去对齐，段边界会整体错位。要求字数连续
       chain_settle_rounds 轮不变才认，每轮 check_sec 秒。
+    ★ 21.2.2：等待期间读 Project.GetTranscribeAudioStatus()，把 JobStatus /
+      完成百分比 / 当前片段 / 预计剩余时间放进状态串；任务仍在跑时即使字数
+      暂时不变也不当完成。该状态是 app 级、可能滞后，API 缺失/异常时退回
+      只看字数稳定的旧行为。
+    ★ 超时必须清掉 _CHAIN 状态：旧代码超时后把 first 留原地，下一轮一开始
+      就立刻再次超时 → 素材永久卡在"等官方转录超时"（实机出现过）。
     """
     try:
         cur = media.GetTranscription() or {}
     except Exception as e:
         return False, "读转录失败（%s）" % type(e).__name__
     segs = cur.get("segments") or []
+    jstat, jrun, _jinfo, jtxt = ("", False, {}, "")
+    if proj is not None:
+        jstat, jrun, _jinfo, jtxt = _job_snapshot(proj)
+    now = time.time()
     if not segs:
         _CHAIN.pop(mpath, None)
+        if jrun:
+            return False, "等官方转录（%s）" % (jtxt or jstat or "进行中")
+        low = jstat.strip().lower()
+        if low in ("failed", "error", "cancelled", "canceled"):
+            return False, "官方转录未产出（%s）" % (jtxt or jstat)
         return False, "还没有官方转录"
     n = sum(len(s.get("text") or "") for s in segs)
     st = _CHAIN.get(mpath)
     if st is None:
-        st = {"n": n, "rounds": 0, "first": time.time()}
+        st = {"n": n, "rounds": 0, "first": now}
     elif st.get("n") != n:
         st["n"] = n
         st["rounds"] = 0
+        st.pop("settled", None)         # 字数又变了：重新等稳定
     else:
         st["rounds"] = int(st.get("rounds") or 0) + 1
     _CHAIN[mpath] = st
 
-    limit = float(cfg.get("chain_timeout_sec", 600) or 0)
-    if limit and time.time() - st["first"] > limit:
-        return False, "等官方转录超时（%d 字，%d 秒）" % (n, int(time.time() - st["first"]))
     need = max(1, int(cfg.get("chain_settle_rounds", 2)))
-    if st["rounds"] < need:
-        return False, "等官方转录稳定（%d/%d 轮，%d 字）" % (st["rounds"], need, n)
-    return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
+    if st.get("settled"):
+        return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
+    if not jrun and int(st.get("rounds") or 0) >= need:
+        st["settled"] = True
+        _CHAIN[mpath] = st
+        return True, "官方转录已完成（%d 段 / %d 字）" % (len(segs), n)
+
+    limit = float(cfg.get("chain_timeout_sec", 600) or 0)
+    elapsed = now - st["first"]
+    if limit and elapsed > limit:
+        _CHAIN.pop(mpath, None)         # ★ 清掉，下一轮重新计时（否则永久超时）
+        extra = ("；官方任务仍在跑（%s）" % jtxt) if jrun else ""
+        return False, "等官方转录超时（%d 字，%d 秒%s）" % (n, int(elapsed), extra)
+    if jrun:
+        return False, "等官方转录完成（%s；%d 字，稳定 %d/%d 轮）" % (
+            jtxt or jstat or "进行中", n, int(st.get("rounds") or 0), need)
+    return False, "等官方转录稳定（%d/%d 轮，%d 字）" % (
+        int(st.get("rounds") or 0), need, n)
 
 
 def _official_baseline(mpath):
@@ -776,6 +840,31 @@ def _chain_doc(media, blocks, fps, cfg, words_abs=None, mpath=""):
     if not osegs:
         return None, "官方转录为空"
     log("  [结构] 借结构来源：%s（%d 段）" % (src, len(osegs)))
+    # ★ Start TC 非零：我们的识别块/逐字时间是【文件 0 帧】基准（ASR 从 0 秒起），
+    #   官方结构是【素材源时间码】（从 Start TC 起算）。对齐前把我们的时间整体
+    #   平移到同一基准；否则静音区间/切点/词时间全都会错位。
+    base_f = TR.media_start_frame(media, fps)
+    base_s = float(base_f) / float(fps or 1.0)
+    if base_s:
+        # 防御：若官方转录实际是 0 基（与 21.2.2 文档不符），就别平移
+        try:
+            first_o = min(CHAIN.tc2s(s["start"], fps) for s in osegs
+                          if s.get("start"))
+        except Exception:
+            first_o = None
+        if first_o is not None and first_o < base_s:
+            base_s = 0.0
+    if base_s:
+        blocks = [(s + base_s, e + base_s, t) for s, e, t in blocks]
+        shifted = []
+        for w in (words_abs or []):
+            try:
+                shifted.append((w[0], float(w[1]) + base_s, float(w[2]) + base_s))
+            except Exception:
+                shifted.append(w)
+        words_abs = shifted
+        log("  [时间] 素材 Start TC 基准 +%.2f 秒（%d 帧 @%gfps）"
+            % (base_s, base_f, fps))
     our = CHAIN.attach_words(blocks, words_abs)
     strip = bool(cfg.get("strip_punct", False))
     try:
@@ -1247,10 +1336,12 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         if arep:
             log("  AI 校正：%s" % arep)
 
+    base_frame = _clip_start_frame(media, fps)
     if not chain:
         doc = TR.build_doc(
             _source_time_cues(blocks, fps), fps,
-            strip_punct=bool(cfg.get("strip_punct")))
+            strip_punct=bool(cfg.get("strip_punct")),
+            base_frame=base_frame)
 
     # ★ 官方任务在跑：变更类调用会被拒，先缓存，等它结束再写
     if job_running or _native_job(proj)[1]:
@@ -1348,7 +1439,8 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
         #   块；两边各写一份会出现「SRT 和转录不是同一份字幕」。
         #   非语音段（"(...)" / "(Music)"）与空文本不进 SRT。
         # ★ 长段拆成标准短行 —— 见 _srt_cues_from_doc()。
-        cues = _srt_cues_from_doc(doc, fps, int(cfg.get("chars") or 12), _srt_txt)
+        cues = _srt_cues_from_doc(doc, fps, int(cfg.get("chars") or 12),
+                                  _srt_txt, base_frame=base_frame)
         try:
             import asr_engine as _E
             srt_path = os.path.splitext(mpath)[0] + ".srt"
@@ -1371,7 +1463,7 @@ def do_one(rs, worker, media, mpath, fps, cfg, tl_name="", tl_obj=None,
     return True
 
 
-def _srt_cues_from_doc(doc, fps, max_chars=12, clean=None):
+def _srt_cues_from_doc(doc, fps, max_chars=12, clean=None, base_frame=0):
     """doc → SRT 的 [(开始秒, 结束秒, 文字), ...]：标准短行。
 
     ★ 为什么不能照抄 doc 的段：链式模式下 doc 的段是【官方转录结构】，
@@ -1388,23 +1480,37 @@ def _srt_cues_from_doc(doc, fps, max_chars=12, clean=None):
     import asr_engine as _E
     if clean is None:
         clean = CHAIN.clean_out
+    # ★ Start TC 非零：doc 的时间码是素材源时间（从 Start TC 起算），
+    #   而伴随原视频的 SRT 要 0 基（从文件开头算），这里统一减掉基准。
+    #   若 doc 实际是 0 基（首条比基准还小），不减，避免出现负时间。
+    segs = doc.get("segments") or []
+    base_s = float(base_frame or 0) / float(fps or 1.0)
+    if base_s > 0:
+        try:
+            first_seg = min(CHAIN.tc2s(s["start"], fps) for s in segs
+                            if not CHAIN.is_placeholder(s.get("text"))
+                            and s.get("start"))
+        except Exception:
+            first_seg = None
+        if first_seg is not None and first_seg < base_s:
+            base_s = 0.0
     cues = []
-    for s in (doc.get("segments") or []):
+    for s in segs:
         if CHAIN.is_placeholder(s.get("text")):
             continue
         raw = s.get("text") or ""
         if not raw:
             continue
         try:
-            st = CHAIN.tc2s(s["start"], fps)
-            en = CHAIN.tc2s(s["end"], fps)
+            st = CHAIN.tc2s(s["start"], fps) - base_s
+            en = CHAIN.tc2s(s["end"], fps) - base_s
         except Exception:
             continue
         wrel = []
         for w in (s.get("words") or []):
             try:
-                a = CHAIN.tc2s(w["start"], fps) - st
-                b = CHAIN.tc2s(w["end"], fps) - st
+                a = CHAIN.tc2s(w["start"], fps) - base_s - st
+                b = CHAIN.tc2s(w["end"], fps) - base_s - st
             except Exception:
                 continue                    # 官方没给词时间 → 跳过
             wrel.append((w.get("text") or "", a, b))
@@ -1570,6 +1676,9 @@ def run_once(rs, worker, cfg, adopt=False):
             log("素材 %s → 判定失败（%s: %s），本轮跳过"
                 % (os.path.basename(path), type(e).__name__, e))
             return
+        if not need:
+            # 不需要做：清掉旧的"等官方"计时，免得下次重做时拿旧 first 立刻超时
+            _CHAIN.pop(path, None)
         if adopt and not need:
             cur = mi.GetTranscription() or {}
             fpa, sega = _fp(cur)
@@ -1585,7 +1694,7 @@ def run_once(rs, worker, cfg, adopt=False):
                 return
         if need and chain:
             # 原生转录：有官方转录还不够，得等它写完（字数连续 N 轮不变）
-            ok, cwhy = _chain_ready(mi, path, cfg)
+            ok, cwhy = _chain_ready(mi, path, cfg, proj=proj)
             if not ok:
                 log("素材 %s → %s" % (os.path.basename(path), cwhy))
                 last_media, last_state = os.path.basename(path), cwhy

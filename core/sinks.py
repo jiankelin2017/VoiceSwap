@@ -31,7 +31,7 @@ class Sink:
 
 
 class ApiSink(Sink):
-    """官方 API：SetTranscription（素材项 + 时间线媒体项）。"""
+    """官方 API：SetTranscription（只写素材媒体项；时间线转录由片段生成，不能直接设）。"""
 
     name = "api"
     label = "官方 API（SetTranscription）"

@@ -82,7 +82,6 @@ def inject_blocks(tl, mp, blocks, fps, backup_key, media=None, strip=False):
     """把识别块（源时间）直接写成转录，避开 SRT 的"去标点"损失。"""
     cues = [(int(round(s * fps)), int(round(e * fps)),
              (strip_punct(t) if strip else t)) for s, e, t in blocks]
-    doc = TR.build_doc(cues, fps)
     if media is None:
         try:
             clips = TR.timeline_clips(tl)
@@ -90,6 +89,9 @@ def inject_blocks(tl, mp, blocks, fps, backup_key, media=None, strip=False):
                 media = clips[0]["item"].GetMediaPoolItem()
         except Exception:
             media = None
+    # ★ 素材 Start TC 非零：识别块是文件 0 帧基准，写转录要按 Start TC 平移
+    base_frame = TR.media_start_frame(media, fps) if media is not None else 0
+    doc = TR.build_doc(cues, fps, base_frame=base_frame)
     return TR.inject_doc(mp, tl, doc, fps, backup_key=backup_key, media=media,
                          log=log)
 
@@ -137,9 +139,9 @@ def main():
     res = inject_blocks(tl, mp, blocks, fps, backup_key=srt,
                         media=media_item, strip=args.strip_punct)
     if res.get("ok"):
-        log("转录已替换：%d 段 / %d 词（素材=%s，时间线项=%s）"
+        log("转录已替换：%d 段 / %d 词（素材=%s）%s"
             % (res["segments"], res["words"], res["media"],
-               "✓" if res.get("timeline_item") else "×"))
+               "（降级：省略词时间）" if res.get("fallback") else ""))
         if res.get("backup"):
             log("  旧转录备份%s：%s"
                 % ("（已存在，未覆盖）" if res.get("backup_kept") else "已保存",
